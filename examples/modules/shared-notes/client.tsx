@@ -64,9 +64,14 @@ function Notebook({ id, Button, close }: Pick<PageProps, "Button" | "close"> & {
   </main>
 }
 
-function Notes({ Button }: PageProps) {
-  const [id, setId] = useState<string | null>(null)
-  return id ? <Notebook key={id} id={id} Button={Button} close={() => setId(null)} /> : <Notebooks Button={Button} open={setId} />
+function Notes({ Button, items }: PageProps) {
+  const [local, setLocal] = useState<string | null>(null)
+  const id = items ? items.target?.workspaceId ?? null : local
+  function show(workspaceId: string | null) {
+    if (items) items.open(workspaceId ? { workspaceId } : null)
+    else setLocal(workspaceId)
+  }
+  return id ? <Notebook key={id} id={id} Button={Button} close={() => show(null)} /> : <Notebooks Button={Button} open={show} />
 }
 
 export const sidebar = { top: { label: "Shared notes", href: "@notes", icon: "notebook" } } satisfies ClientExports["sidebar"]

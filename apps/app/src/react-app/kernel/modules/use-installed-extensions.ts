@@ -1,5 +1,6 @@
 import { useMemo, useSyncExternalStore } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { isTestCopy } from "@openwork/types/extensions";
 import type { ClientApp, Release } from "@openwork/ui/modules";
 import { confirmedGrant } from "./activation";
 import { extensionChoices, type ExtensionChoice } from "./extension-choices";
@@ -68,7 +69,7 @@ export function useInstalledExtensions(connection: ExtensionConnection | undefin
     queryKey, enabled: !!connection && enabled, retry: false, gcTime: 0,
     staleTime: ({ state }) => idle(state.data) ? 90_000 : ttl,
     refetchOnWindowFocus: "always",
-    refetchInterval: ({ state }) => idle(state.data) ? 60_000 : 10_000,
+    refetchInterval: ({ state }) => idle(state.data) ? 60_000 : state.data?.pins.some(pin => isTestCopy(pin.id)) ? 2_000 : 10_000,
     queryFn: ({ signal }) => {
       if (!connection) throw new Error("Select a signed-in workspace first.");
       return connection.discover(granted, signal).catch(error => {

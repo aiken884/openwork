@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, useContext, type ReactNode } from "react";
 import type { Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
-import { extensionDigest, extensionRelease, sha256, type ExtensionPin, type ExtensionRelease } from "@openwork/types/extensions";
+import { extensionDigest, extensionRelease, sha256, testCopyId, type ExtensionPin, type ExtensionRelease } from "@openwork/types/extensions";
 import { compileClient } from "../../../packages/module-host/runtime/build.mjs";
 import savedRelease from "../../../packages/types/test/fixtures/shared-notes-1.0.0.json";
 import { interceptRequests } from "./composition-fetch";
@@ -728,15 +728,16 @@ test("revoked server access invalidates the selected bundle and does not reuse i
 });
 
 async function publish(state: ReturnType<typeof server>, revision: number, code = `export default async () => (
-  {features:{main:{content:{home:{label:"Home",render:()=>"Version ${revision}"}}}}})`, media?: ExtensionRelease["media"]) {
+  {features:{main:{content:{home:{label:"Home",render:()=>"Version ${revision}"}}}}})`, media?: ExtensionRelease["media"], id = identity.id,
+  workspacePermissions?: ExtensionRelease["workspacePermissions"]) {
   const version = revision + ".0.0";
   const release = {
-    format: 1, ...identity, version, permissions: [], requiredPermissions: [],
-    client: { abi: 1, code, sha256: await sha256(code) }, ...(media && { media }),
+    format: 1, ...identity, id, version, permissions: [], requiredPermissions: [],
+    client: { abi: 1, code, sha256: await sha256(code) }, ...(media && { media }), ...(workspacePermissions && { workspacePermissions }),
   } satisfies ExtensionRelease;
-  const target = { ...identity, version, digest: await extensionDigest(release), revision, actions: [], client: true };
-  state.snapshots.set([path, pin.id, revision, target.digest].join("/"), { ...actor, pin: target, release });
-  state.catalog = [target, ...state.catalog.filter(item => item.id !== pin.id)];
+  const target = { ...identity, id, version, digest: await extensionDigest(release), revision, actions: [], client: true };
+  state.snapshots.set([path, id, revision, target.digest].join("/"), { ...actor, pin: target, release });
+  state.catalog = [target, ...state.catalog.filter(item => item.id !== id)];
   await refresh("installed-extensions");
 }
 
@@ -789,6 +790,51 @@ test.each(["hold", "recording", "call"])("an update waits for a running %s, then
   expect(ui?.locked).toBe(false);
   expect(activated).toHaveBeenCalledTimes(2);
   expect(backgroundChecks()).toEqual([false, false]);
+});
+
+test("an author's open test copy updates by itself, unless something unsaved is protected", async () => {
+  const state = server();
+  state.catalog = [];
+  const id = await testCopyId(identity.id, actor.memberId);
+  const interval = () => {
+    const query = cache.getQueryCache().find({ queryKey: ["den", "installed-extensions"], type: "active", exact: false });
+    return Reflect.get(query?.options ?? {}, "refetchInterval")(query);
+  };
+  await show();
+  await publish(state, 1, undefined, undefined, id);
+  expect(host.textContent).toBe("Version 1");
+  expect(interval()).toBe(2_000);
+  await act(async () => { ui?.open(id, () => {}); });
+  await publish(state, 2, undefined, undefined, id);
+  expect(host.textContent).toBe("Version 2");
+  expect(ui?.updates).toEqual([]);
+  await show("first", <Editor />);
+  await publish(state, 3, undefined, undefined, id);
+  expect(host.textContent).toBe("Version 2");
+  expect(ui?.updates).toEqual([id]);
+  await show("first");
+  expect(host.textContent).toBe("Version 3");
+
+  await publish(state, 1);
+  await act(async () => { ui?.open(identity.id, () => {}); });
+  await publish(state, 2);
+  expect(ui?.updates).toEqual([identity.id]);
+});
+
+test("a workspace read in progress never delays an update", async () => {
+  const reading = Promise.withResolvers<void>();
+  const state = server(async () => { reading.resolve(); return new Promise<Response>(() => {}); });
+  const code = await compileClient(() => `
+    import { useWorkspace } from "openwork:workspace"
+    function Page() { return useWorkspace().status }
+    export const content = { home: Page }
+  `, { ...manifest, backend: undefined, workspacePermissions: ["workspace.read"] }, "client.tsx");
+  await show();
+  await publish(state, 2, code, undefined, undefined, ["workspace.read"]);
+  await reading.promise;
+  await publish(state, 3);
+  expect(host.textContent).toBe("Version 3");
+  expect(ui?.updates).toEqual([]);
 });
 
 test("an update waits while the extension captures sound, even if it reports no recording", async () => {

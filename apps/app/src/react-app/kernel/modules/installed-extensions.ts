@@ -201,11 +201,14 @@ export function extensionSession(client: Client, organizationId: string, userId:
           finish(signal);
           return response;
         };
-        const send = (body: string, request: AbortSignal, path: string) => track(async () => {
-          const response = await post(body, request, path);
-          if (response.status === 409) refresh?.();
-          return response;
-        });
+        const send = (body: string, request: AbortSignal, path: string) => {
+          const run = async () => {
+            const response = await post(body, request, path);
+            if (response.status === 409) refresh?.();
+            return response;
+          };
+          return path === "/workspaces/read" ? run() : track(run);
+        };
         const purpose = release.sessions;
         if (purpose) {
           const storageKey = await sha256(JSON.stringify([organizationId, memberId, pin.id]));
@@ -469,7 +472,7 @@ export function extensionSession(client: Client, organizationId: string, userId:
           ...(release.systemPermissions && { "openwork:permissions": systemAccess(pin.name, release.systemPermissions, current, signal) }),
           ...(release.workspacePermissions && { "openwork:workspace": {
             ...workspaceHooks({
-              memberId, permissions: release.workspacePermissions, current, send, source: { id: pin.id, name: pin.name, signal },
+              memberId, permissions: release.workspacePermissions, current, send, outdated: refresh, source: { id: pin.id, name: pin.name, signal },
               superseded: () => !signal.aborted && granted() && !active(pin) && approved.some(item => item.id === pin.id),
             }),
             WorkspaceSharing,

@@ -8,6 +8,10 @@ With Node 24.24 or newer in the 24.x line, run `npm test` to check the saved not
 
 For a browser preview, run `npm install`, `npm run typecheck` and `npm run dev`. Open the displayed loopback URL. Select **Preview a lost connection** to see that an unsaved note stays on the page. Saving here changes only the preview's memory. Reload to reset. This is a UI example. It cannot verify your organization's access settings.
 
+## Try it in OpenWork
+
+Run `openwork extensions dev . --org <organization-id>` to add your own test copy to OpenWork. It changes each time you save a file, and only you can see it. Press Ctrl+C to remove it. The notebook you have open stays open because `client.tsx` keeps it in `items`.
+
 ## Make it yours
 
 Edit `notes.ts` and its test together. Read new fields defensively. Render the accepted records in `editor.tsx`. The local fixture and installed client use that same editor, so it takes its data, actions and `Button` as props and imports only types from OpenWork. `client.tsx` connects it to the workspace and sharing controls. Keep shared styles in `style.ts` and use theme colors such as `var(--border)`. The host counts rows that fail your record guard without erasing them.

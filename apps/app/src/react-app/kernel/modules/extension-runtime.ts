@@ -1,4 +1,4 @@
-import type { ExtensionPin } from "@openwork/types/extensions";
+import { isTestCopy, type ExtensionPin } from "@openwork/types/extensions";
 import type { ClientSource, ExtensionHold } from "@openwork/ui/modules";
 import { matching, type ExtensionConnection, type Installations } from "./installed-extensions";
 
@@ -74,7 +74,7 @@ export function extensionRuntime(connection: ExtensionConnection, access: Access
   function held(id: string, slot: Slot) {
     if (slot.forced) return false;
     const live = running(slot);
-    return locked() || (!!live && (live.holds.size > 0 || live.recordings.size > 0 || live.binding.busy() || [...pages.values()].some(page => page.source === id)));
+    return locked() || (!!live && (live.holds.size > 0 || live.recordings.size > 0 || live.binding.busy() || (!isTestCopy(id) && [...pages.values()].some(page => page.source === id))));
   }
 
   function acquire(live: Version, owner: AbortSignal, ended: (hold: ExtensionHold) => void) {

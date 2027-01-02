@@ -155,6 +155,10 @@ export const extensionRelease = extensionManifest.extend({
   .refine(value => value.backend ? value.backend.descriptor.id === value.id : value.permissions.length === 0,
     "Check the service identity and requested permissions.")
 
+/** One author's own copy of an extension, kept in step with their project by `openwork extensions dev`. */
+export const isTestCopy = (id: string) => /-test-[a-f0-9]{6}$/.test(id)
+export const testCopyId = async (id: string, memberId: string) => id + "-test-" + (await sha256(memberId)).slice(0, 6)
+
 export const extensionPin = z.strictObject({
   id: slug, name: label, version, revision: z.int().positive(), digest,
   client: z.boolean(),

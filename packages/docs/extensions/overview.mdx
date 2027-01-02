@@ -46,6 +46,26 @@ openwork extensions review release.json
 
 The folder name becomes the extension's ID and name. Edit `notes.ts` for the records, `editor.tsx` for the page and `client.tsx` for what it reads from OpenWork. Then see [components and colors](/extensions/design), [shared workspaces](/extensions/workspaces) and [installing a release](/extensions/install).
 
+### Try it while you build
+
+See each change in your own OpenWork as you save it. You need a [saved CLI login](/cloud/cli), the `openworkModules` feature and permission to [install extensions](/extensions/install).
+
+```sh
+openwork extensions dev . --org <organization-id>
+```
+
+Review what the extension can access and answer `y`. OpenWork adds a copy marked **Test** to your sidebar. Save a file and the open page changes within a few seconds. Keep the open item in `items`, as the starter does, and the page stays on it.
+
+- Only you get the test copy. It has its own records, apart from any installed version.
+- A mistake in your code leaves the last working version running and prints what to fix.
+- Text protected with `useLayoutProtection` is never replaced. Choose **Update** when you're ready.
+- A change that asks for more access waits for your answer.
+- OpenWork asks you to confirm your sign-in again during a long session, as it does for other admin changes.
+
+Press Ctrl+C to stop. This removes the test copy and keeps its records for next time. An agent can run the same command with `--json` and `--approve <digest>`, using the digest from `openwork extensions review .`.
+
+The command supports extensions with a page and no `backend.json` or model behavior. Saving a file doesn't change what your organization has installed. To share your work, build and install a release.
+
 Use a checkout of the repository, described below, for a server function, a connected preview or a change to OpenWork's own controls.
 
 ## How an extension fits together

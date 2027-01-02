@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
 import { toast } from "@/components/ui/sonner";
+import { isTestCopy } from "@openwork/types/extensions";
 import { glyph, SourceBoundary, useSourceProblem, useSourceUI, type SourceUI } from "@/react-app/kernel/modules/composition";
 import { PublicPart } from "@/react-app/kernel/modules/public-part";
 import { organizationModuleRoute, workspaceSessionRoute } from "./workspace-routes";
@@ -91,6 +92,7 @@ function ReviewedItems({ ui }: { ui: SourceUI }) {
           {Render ? <Render {...props} /> : <SidebarMenuButton type="button" isActive={path === (ui.resolved.report.state.activePage ?? pathname)}
             className="text-sidebar-foreground/80" tooltip={item.label} onClick={open}>
             <Icon className="size-4" /><span className="truncate">{item.label}</span>
+            {isTestCopy(source) && <span className="ml-auto text-xs text-muted-foreground">Test</span>}
           </SidebarMenuButton>}
         </SourceBoundary>
       </SidebarMenuItem>;

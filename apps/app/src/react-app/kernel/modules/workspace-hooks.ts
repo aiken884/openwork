@@ -17,6 +17,7 @@ type Connection = {
   send: (body: string, signal: AbortSignal, path: ReturnType<typeof workspaceEndpoint>) => Promise<Response>;
   current: () => boolean;
   superseded?: () => boolean;
+  outdated?: () => void;
   source?: { id: string; name: string; signal: AbortSignal };
 };
 type Read = {
@@ -81,7 +82,10 @@ export function workspaceHooks(connection: Connection): WorkspaceHooks {
     if (response.ok) return workspaceResult.parse(payload);
     const code = payload && typeof payload === "object" && "error" in payload && typeof payload.error === "string" ? payload.error : "";
     if (live && response.status === 400) throw new LegacyRead();
-    if (response.status === 403 && code === "workspace_update_required") throw new AccessEnded("update-required");
+    if (response.status === 403 && code === "workspace_update_required") {
+      connection.outdated?.();
+      throw new AccessEnded("update-required");
+    }
     const message = messages.get(code);
     if (message) throw new Error(message);
     if ([401, 403, 404, 410].includes(response.status)) throw new AccessEnded();

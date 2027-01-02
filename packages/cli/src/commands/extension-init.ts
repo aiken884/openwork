@@ -34,5 +34,6 @@ export function init(context: Context) {
   }
   const result = { directory, files: files.map(item => item.name), dryRun }
   emit(context.io, context.json, result, (dryRun ? "Would create" : "Created") + " " + name + " in " + directory +
-    (dryRun ? "\n" + result.files.join("\n") : "\nRun npm test in the project, then openwork extensions build . --out release.json and openwork extensions review release.json."))
+    (dryRun ? "\n" + result.files.join("\n") : "\nRun npm test in the project. To try it in your own OpenWork as you edit, run openwork extensions dev " + basename(directory) +
+      " --org <id>.\nTo share it, run openwork extensions build . --out release.json and openwork extensions review release.json."))
 }

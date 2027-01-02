@@ -51,10 +51,12 @@ let reads: (LiveRead | undefined)[];
 let present: readonly string[];
 let answer: (live?: LiveRead) => Response | Promise<Response>;
 let replaced: boolean;
+let updateChecks = 0;
 function open() {
   const hooks = workspaceHooks({
     memberId, permissions: ["workspace.read", "workspace.write", "workspace.presence"], current: () => !lifetime.signal.aborted && !replaced,
     superseded: () => replaced,
+    outdated: () => { updateChecks++; },
     source: { id: "shared", name: "Shared", signal: lifetime.signal },
     async send(body) {
       const { live } = workspaceRead.parse(JSON.parse(body));
@@ -290,9 +292,11 @@ test("a replacement release retires the old pin, clears saved rows and signals t
   sockets[0].check();
   await tick();
   const prior = page;
+  const checked = updateChecks;
   answer = () => Response.json({ error: "workspace_update_required" }, { status: 403 });
   sockets[0].check();
   await tick();
+  expect(updateChecks).toBe(checked + 1);
   expect(page.connection?.state).toBe("update-required");
   expect(page.status).toBe("offline");
   expect(prior.recordPath(note.id)).toBeNull();

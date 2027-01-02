@@ -842,6 +842,8 @@ Create a small shared notebook with `openwork extensions init my-notes`. Choose 
 
 The [workspace guide](../docs/extensions/workspaces.mdx) explains the optional browser example and the difference between preview data and installed records. Review the digest and permissions before installing the release.
 
+Use `openwork extensions dev my-notes --org <organization-id>` to try the project in your own OpenWork as you edit it. Review its access once. Each file you save then updates a test copy that only you can see. Ctrl+C removes the copy and keeps its records. This needs the same admin permission and recent sign-in as installing a release. See [Try it while you build](../docs/extensions/overview.mdx#try-it-while-you-build).
+
 Use `openwork extensions rehearse release.json` to simulate workspace access. In a source checkout add `--mode den` for a [disposable server rehearsal](../docs/extensions/workspaces.mdx#rehearse-access-before-installation) against the same digest. Use synthetic records with `--file rehearsal.json`. Neither mode calls a model or signs in to an existing organization.
 
 The alpha CLI can [build typed model behaviors](../docs/extensions/model-behaviors.mdx) outside the OpenWork repository. Generate type declarations in your extension directory with `openwork extensions sdk --out openwork.d.ts`. Build and inspect a portable release before choosing an audience.

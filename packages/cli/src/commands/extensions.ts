@@ -10,8 +10,8 @@ import { field } from "../json.ts"
 import { parseModelProviders } from "../den.ts"
 import { emit, table } from "../output.ts"
 
-const path = "/v1/org/extensions"
-type ChangeContext = Context & { flags: { devApproval?: string; none?: boolean } }
+export const path = "/v1/org/extensions"
+export type ChangeContext = Context & { flags: { devApproval?: string; none?: boolean } }
 
 async function bindModelRoute(context: Context, release: ExtensionRelease) {
   const { provider, out } = context.flags
@@ -191,7 +191,7 @@ async function organizationSession(context: Context) {
   return session
 }
 
-async function catalog(context: Context) {
+export async function catalog(context: Context) {
   const session = await organizationSession(context)
   const result = extensionSourceCatalog.safeParse(await api(context.io, session, "GET", path + "/source"))
   if (!result.success || result.data.organizationId !== session.orgId) {
@@ -233,7 +233,7 @@ function sourceOrigin(source: string) {
   return /^https:/i.test(source) ? new URL(source).origin : lstatSync(source).isDirectory() ? "Local project" : "Local release"
 }
 
-function capabilities(release: ExtensionSourcePin | ExtensionRelease, behavior: readonly string[], tools: readonly string[]) {
+export function capabilities(release: ExtensionSourcePin | ExtensionRelease, behavior: readonly string[], tools: readonly string[]) {
   const { provides, sessions, servicePermissions } = services(release)
   return new Set([
     ...(release.client ? ["native client"] : []), ...(sessions ? ["assignment chats"] : []),
@@ -361,7 +361,7 @@ export async function why(context: Context) {
     [id, status.version, status.status].filter(Boolean).join("  ") + "\n" + hint)
 }
 
-async function put(context: Context, session: Session, target: string, body: unknown) {
+export async function put(context: Context, session: Session, target: string, body: unknown) {
   try {
     return await withRecentSignIn(context, session, current => api(context.io, current, "PUT", target, body))
   } catch (error) {
@@ -376,7 +376,7 @@ async function put(context: Context, session: Session, target: string, body: unk
   }
 }
 
-function confirmedRevision(reply: unknown, key: "revision" | "audienceRevision", expected: number, unchanged: boolean) {
+export function confirmedRevision(reply: unknown, key: "revision" | "audienceRevision", expected: number, unchanged: boolean) {
   const revision = field(reply, key)
   if (typeof revision !== "number" || !Number.isSafeInteger(revision) || (field(reply, "unchanged") === true) !== unchanged
     || (unchanged ? revision !== expected : revision <= expected)) {
@@ -387,7 +387,7 @@ function confirmedRevision(reply: unknown, key: "revision" | "audienceRevision",
 
 const activation = "Members also need the openworkModules feature grant and required permissions. Open clients load changes within a minute. Older versions need a restart or refresh."
 
-function privileges(release: ExtensionSourcePin | ExtensionRelease) {
+export function privileges(release: ExtensionSourcePin | ExtensionRelease) {
   const { permissions, requiredPermissions } = release
   return {
     details: { permissions, requiredPermissions, workspacePermissions: release.workspacePermissions, media: release.media, systemPermissions: release.systemPermissions, ...services(release), client: Boolean(release.client), activation },

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url"
 import test from "node:test"
 import ts from "typescript"
 import { buildCliTarGz } from "../scripts/pack-cli.ts"
+import { extensionChange } from "#extension-schema"
 import { clientTypes, extensionTypes, loadExtension } from "../src/extension-source.ts"
 import { BETA, DETAILS, ORG, harness, type Reply } from "./harness.ts"
 
@@ -930,4 +931,90 @@ test("why checks the current account only, validates the identity and never requ
   const invalid = pilots()
   assert.equal(await invalid.run("extensions", "why", "../source", ...orgOption), 1)
   assert.equal(invalid.calls.length, 0)
+})
+
+test("dev keeps one member's own copy in step with saved files and removes it at the end", async t => {
+  const { dir, root } = fixture()
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const project = join(dir, "project")
+  mkdirSync(project)
+  const write = (label: string, permissions: string[] = []) => {
+    writeFileSync(join(project, "openwork.json"), JSON.stringify({ id: "team-board", name: "Team board", version: "1.0.0", client: "client.tsx", permissions }))
+    writeFileSync(join(project, "client.tsx"), "export const sidebar = { top: { label: " + label + " } }")
+  }
+  write('"First"')
+  const listeners = process.listeners("SIGINT")
+  const id = /^team-board-test-[a-f0-9]{6}$/
+  const removals: unknown[] = []
+  function session(options: { interactive?: boolean; confirm?: boolean; installed?: unknown[]; put?: (count: number) => Reply | undefined } = {}) {
+    let revision = 4
+    let count = 0
+    return harness({
+      interactive: options.interactive, confirm: options.confirm, env: { OPENWORK_API_TOKEN: token },
+      routes: ({ method, path, body }) => {
+        if (path === base + "/source") return { body: { organizationId: ORG.id, userId: "user_1", memberId: ownerId, installations: options.installed ?? [] } }
+        if (method !== "PUT" || path !== base) return
+        if (body && typeof body === "object" && "release" in body && body.release === null) removals.push(body)
+        return options.put?.(++count) ?? { body: { revision: ++revision } }
+      },
+    })
+  }
+  const until = async (ready: () => boolean) => {
+    for (let i = 0; i < 200 && !ready(); i++) await new Promise(resolve => setTimeout(resolve, 25))
+    assert.ok(ready())
+  }
+  const stop = () => { for (const listener of process.listeners("SIGINT")) if (!listeners.includes(listener)) listener("SIGINT") }
+  const command = ["extensions", "dev", project, "--org", ORG.id]
+
+  const refused = session()
+  assert.equal(await refused.run(...command), 1)
+  const { digest } = await loadExtension(project)
+  assert.match(refused.err.join(""), new RegExp(digest))
+  assert.equal(await session({ interactive: true }).run(...command), 1)
+  const review = session()
+  assert.equal(await review.run(...command, "--dry-run"), 0, review.err.join("\n"))
+  assert.equal(review.sent("PUT", base).length, 0)
+
+  const cli = session()
+  const running = cli.run(...command, "--approve", digest)
+  const puts = () => cli.sent("PUT", base).map(call => extensionChange.parse(call.body))
+  const said = (event: string) => cli.out.some(line => line.includes('"event":"' + event + '"'))
+  await until(() => said("ready"))
+  write('"Second"')
+  await until(() => puts().length === 2)
+  write("")
+  await until(() => said("not_updated"))
+  write('"Third"', ["workspace.read"])
+  await until(() => cli.out.some(line => line.includes("also asks for workspace.read")))
+  assert.equal(puts().length, 2)
+  stop()
+  assert.equal(await running, 0, cli.err.join("\n"))
+  const [first, second, last] = puts()
+  assert.ok(first && second && last)
+  assert.match(first.id, id)
+  assert.equal(first.release?.name, "Team board (test)")
+  assert.deepEqual(first.audience, { mode: "members", members: [ownerId] })
+  assert.equal(first.expectedRevision, 0)
+  assert.match(second.release?.client?.code ?? "", /Second/)
+  assert.deepEqual([second.expectedRevision, second.expectedAudienceRevision, second.audience], [5, 1, undefined])
+  assert.deepEqual([last.release, last.expectedRevision, last.approvedDigest], [null, 6, second.approvedDigest])
+  assert.ok(said("removed"))
+
+  write('"First"')
+  const taken = session({ put: count => count > 1 ? { status: 409, body: { error: "revision_conflict" } } : undefined })
+  const conflicting = taken.run(...command, "--approve", digest)
+  await until(() => taken.out.some(line => line.includes('"event":"ready"')))
+  write('"Second"')
+  assert.equal(await conflicting, 1)
+  assert.match(taken.err.join(""), /somewhere else/)
+  assert.equal(removals.length, 1)
+
+  write('"First"')
+  const shared = { id: first.id, name: "Team board (test)", version: "1.0.0", revision: 3, digest: "a".repeat(64), client: true, actions: [],
+    permissions: [], requiredPermissions: [], audience: { mode: "everyone" }, audienceRevision: 2 }
+  const open = session({ installed: [shared] })
+  assert.equal(await open.run(...command, "--approve", digest), 1)
+  assert.match(open.err.join(""), /Other people can open this test copy/)
+  assert.equal(open.sent("PUT", base).length, 0)
+  assert.deepEqual(process.listeners("SIGINT"), listeners)
 })
