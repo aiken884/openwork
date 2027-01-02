@@ -18,7 +18,7 @@ export async function assignmentChats(seed: Seed) {
 export const question = "Which recording check should we add?";
 export const suggestion = "Play back a ten-second audio sample before recording.";
 
-type ModelStep = {
+export type ModelStep = {
   prompt: string;
   offered(name: string): boolean;
   messages: { role: string }[];
@@ -56,7 +56,13 @@ export async function sessionMessages(seed: Seed) {
   };
 }
 
-async function launchAssignments(seed: Seed, extend?: (request: ModelStep) => unknown) {
+export async function assignmentReviewers(seed: Seed) {
+  const world = await launchAssignments(seed, undefined, true);
+  if (!world.reviewers) throw new Error("No local reviewers.");
+  return { ...world, reviewers: world.reviewers };
+}
+
+async function launchAssignments(seed: Seed, extend?: (request: ModelStep) => unknown, invite = false) {
   if (process.env.OPENWORK_EVAL_DEN_API_URL) throw new Error("This proof needs an isolated Den.");
   const stack = new AsyncDisposableStack();
   try {
@@ -71,6 +77,13 @@ async function launchAssignments(seed: Seed, extend?: (request: ModelStep) => un
     const [api, web, webPort] = await allocateFreePorts(3);
     if (!api || !web || !webPort) throw new Error("Three local ports are required.");
     const callbackToken = crypto.randomUUID();
+    const reviewers = invite
+      ? await (await import("./assignment-reviewers.ts")).startReviewers(seed, `http://127.0.0.1:${api}`)
+      : undefined;
+    if (reviewers) {
+      stack.defer(() => reviewers.close());
+      extend = reviewers.native;
+    }
     const modelOptions = { port: 0, extend };
     const model = await startTestModel(modelOptions);
     stack.defer(() => model.close());
@@ -84,9 +97,12 @@ async function launchAssignments(seed: Seed, extend?: (request: ModelStep) => un
       org: { name: "Creative team", ...(extend && { members: { teammate: { name: "Teammate" } } }) }, env: {
       DEN_DEPLOYMENT: "cloud", DEN_OPENWORK_WEB_ENABLED: "true", OPENWORK_CHAT_CELL_URL: host.url,
       ...(extend && { OPENWORK_CHAT_DEN_TOKEN: callbackToken }),
+      ...reviewers?.env,
       OPENWORK_CHAT_CELL_TOKEN: token, OPENWORK_CHAT_MODEL_ID: "local-test",
     } });
-    const organizationId = await enableOrganizationCapabilities(seed, den.admin, { openworkModules: true, cloudChats: true });
+    const organizationId = await enableOrganizationCapabilities(seed, den.admin, {
+      openworkModules: true, cloudChats: true, ...(reviewers && { personalAgents: true as const }),
+    });
     const { currentMember: { id } } = z.object({ currentMember: z.object({ id: z.string() }) }).parse((await seed.api(den.admin, "/v1/org")).body);
     async function write(url: string, method: string, data: object) {
       const result = await seed.api(den.admin, url, { method, body: JSON.stringify(data) });
@@ -100,6 +116,7 @@ async function launchAssignments(seed: Seed, extend?: (request: ModelStep) => un
       const teammate = z.object({ currentMember: z.object({ id: z.string() }) }).parse(result.body).currentMember;
       await write(`/v1/members/${teammate.id}/openwork-web`, "POST", { enabled: true });
     }
+    await reviewers?.prepare(den.admin, den.members.teammate);
     await write("/v1/org/extensions", "PUT", { organizationId, id: release.id, release, approvedDigest,
       expectedRevision: 0, audience: { mode: "members", members: [id] } });
     const app = extend ? (await signedInAppWeb(seed, {
@@ -107,7 +124,7 @@ async function launchAssignments(seed: Seed, extend?: (request: ModelStep) => un
       mocks: { agent: seed.mock({ isolatedProcessEnv: true }) },
     })).app : await seed.desktop({ den, as: "admin", workspace: false });
     return {
-      app, seat,
+      app, seat, reviewers,
       async count(member: "owner" | "teammate" = "owner") {
         const result = await seed.api(member === "owner" ? den.admin : den.members.teammate, "/v1/cloud/chats");
         return z.object({ chats: z.array(z.unknown()) }).parse(result.body).chats.length;

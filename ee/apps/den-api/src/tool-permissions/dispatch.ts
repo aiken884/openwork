@@ -95,6 +95,9 @@ async function agentToolPermissionRefusal(input: ToolPermissionDispatchInput, ex
   const context = input.actingMemberId && await personalAgentExecutionContext(execution, organizationId, input.actingMemberId)
   if (!context) return { error: "forbidden", message: "This run is no longer active or no longer has access to this agent." }
   if (context.paused) return personalAgentPolicyRefusal("An admin paused this agent.")
+  if (execution.channel && !personalAgentToolIsReadOnly(tool.annotations)) {
+    return personalAgentPolicyRefusal("A peer message cannot authorize changes in connected apps.")
+  }
   const memberId = context.memberId
   const teamAndMember = env.features.deployment === "cloud"
   const teamIds = teamAndMember ? input.teamIds ?? (await listTeamsForMember({ organizationId, memberId })).map(({ id }) => id) : undefined
@@ -123,6 +126,7 @@ async function agentToolPermissionRefusal(input: ToolPermissionDispatchInput, ex
     connectionId: connection.id, toolName: tool.name }
   const chosen = wildcard === "ask" && rules.some(({ kind, toolName, rule }) => kind === "agent" && toolName !== "*" && rule !== "block")
   if (state === "off" && !chosen) {
+    if (execution.channel) return personalAgentPolicyRefusal(`${connection.name} is off for this agent.`)
     if (await organizationFeatureEnabled(organizationId, "personalAgents", { userId: context.userId ?? undefined })
       && await claimAgentConnectorToolApproval(key)) return null
     return personalAgentPolicyRefusal(`${connection.name} is off for this agent. Ask for access to use it.`)
@@ -132,6 +136,7 @@ async function agentToolPermissionRefusal(input: ToolPermissionDispatchInput, ex
     if (decision?.kind === "refuse") return personalAgentPolicyRefusal(decision.message)
     if (decision?.kind === "allow" || (access === "allow" && decision?.kind !== "ask")) return null
   }
+  if (execution.channel) return personalAgentPolicyRefusal(`${tool.name} needs a person's approval and cannot run in this exchange.`)
   if (tool.name.length > 128 || tool.name === "*") return personalAgentPolicyRefusal(PERSONAL_AGENT_UNAPPROVABLE_WRITE)
   const title = personalAgentToolTitle(tool)
   const approval = await claimOrRequestToolApproval({ ...key, connectionName: connection.name, toolTitle: title })

@@ -1,5 +1,5 @@
 import { workspaceBinding, type WorkspaceBinding } from "./differently-workspace.js"
-import { agentChatProfileSchema, type AgentChatProfile } from "@openwork-ee/headless-protocol"
+import { agentChatProfileSchema, isChannelAgentSession, type AgentChatProfile } from "@openwork-ee/headless-protocol"
 import { randomUUID } from "node:crypto"
 import type { SqlDriver } from "./sql.js"
 import { migrateCells } from "./cells-store.js"
@@ -987,17 +987,17 @@ export class Store {
 
   setResumeGrant(sessionId: string, messageId: string, sealed: string | null) {
     this.db.prepare(`UPDATE turns SET ${RESUME_GRANT_COLUMN} = ? WHERE session_id = ? AND message_id = ?
-      AND (? IS NULL OR NOT EXISTS (
+      AND (? IS NULL OR ? = 1 OR NOT EXISTS (
         SELECT 1 FROM sessions WHERE id = turns.session_id AND profile = 'agent_chat' AND ${storedPiOption} IS NOT ?
-      ))`).run(sealed, sessionId, messageId, sealed, PI_ENGINE)
+      ))`).run(sealed, sessionId, messageId, sealed, Number(isChannelAgentSession(sessionId)), PI_ENGINE)
   }
 
   resumeGrantOf(sessionId: string, messageId: string): { sealed: string; holder: string } | null {
     let id = messageId
     for (let hop = 0; hop < 3; hop += 1) {
       const row = this.db.prepare(`SELECT ${RESUME_GRANT_COLUMN}, kind, parent FROM turns WHERE session_id = ? AND message_id = ?
-        AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = turns.session_id AND profile = 'agent_chat' AND ${storedPiOption} IS NOT ?)`)
-        .get(sessionId, id, PI_ENGINE)
+        AND (? = 1 OR NOT EXISTS (SELECT 1 FROM sessions WHERE id = turns.session_id AND profile = 'agent_chat' AND ${storedPiOption} IS NOT ?))`)
+        .get(sessionId, id, Number(isChannelAgentSession(sessionId)), PI_ENGINE)
       if (!row) return null
       const value = grantRow.parse(row)
       if (value.resume_grant) return { sealed: value.resume_grant, holder: id }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { after, mock, test, type TestContext } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
-import { normalizeDenTypeId } from "@openwork-ee/utils/typeid"
+import { createDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
 import { bootDen, field, startFakeHttpServer, summary, text, type Call } from "./harness.js"
 
 const path = "/v1/cloud/chats"
@@ -1068,6 +1068,185 @@ test("extension session channels relay only scoped, approved requests and revoke
   assert.deepEqual(await revoked.json(), { error: "forbidden" })
   for (const action of [lookup, { ...lookup, confirm: true }, read, stop, follow]) expectStatus(await post(action), 403)
   assert.equal(calls.length, beforeRevoked)
+})
+
+test("mixed extension channels verify Personal Agents on preview and confirmation without opening private chats", async t => {
+  expectStatus(await enabled("openworkModules"))
+  expectStatus(await enabled("personalAgents"))
+  t.after(async () => {
+    expectStatus(await enabled("openworkModules", false))
+    expectStatus(await enabled("personalAgents", false))
+  })
+  await grantWeb(orgId, send, [owner.memberId, member.memberId])
+
+  const agentPath = "/v1/personal-agents"
+  async function createAgent(as: typeof send, name: string) {
+    const result = await as("POST", agentPath, { name, brief: "Private fixture brief, not part of the exchange." })
+    expectStatus(result, 201)
+    return { id: text(field(result.body, "agent", "id"), "Personal Agent ID"), name }
+  }
+  const owned = await createAgent(send, "Outline checker")
+  const shared = await createAgent(other, "Style checker")
+  const privateAgent = await createAgent(other, "Private checker")
+  const offered = await createAgent(other, "Optional team editor")
+  const setAutoAdd = (autoAddOrganization: boolean) => other("PUT", `${agentPath}/${offered.id}/audience`, {
+    organization: true, autoAddOrganization, teams: [],
+  })
+  expectStatus(await setAutoAdd(false))
+  const pausable = await createAgent(send, "Optional checker")
+  expectStatus(await other("PUT", `${agentPath}/${shared.id}/shares/${owner.memberId}`, { role: "collaborator" }))
+  expectStatus(await send("GET", `${agentPath}/${privateAgent.id}`), 404)
+  async function standingChats() {
+    const result = []
+    for (const [as, agent] of [[send, owned], [send, shared], [other, shared], [send, pausable]] as const) {
+      const chat = await as("GET", `${agentPath}/${agent.id}/standing-chat`)
+      expectStatus(chat)
+      result.push(chat.body)
+    }
+    return result
+  }
+  const standingBefore = await standingChats()
+
+  const { extensionDigest, extensionRelease, sha256 } = await import("@openwork/types/extensions")
+  const root = "/v1/org/extensions"
+  const code = "export default () => ({features:{}})"
+  const release = extensionRelease.parse({ format: 1, id: "mixed-review", name: "Mixed Review", version: "1.0.0",
+    permissions: [], requiredPermissions: [], sessions: "Coordinate a fixture review.", client: { abi: 1, code, sha256: await sha256(code) } })
+  const digest = await extensionDigest(release)
+  const pin = { id: release.id, revision: 1, digest }
+  const grant = { memberId: owner.memberId, pin }
+  const route = `${root}/${pin.id}/${pin.revision}/${pin.digest}/sessions`
+  const post = (body: object) => send("POST", route, { ...body, memberId: owner.memberId })
+  expectStatus(await send("PUT", root, { id: pin.id, expectedRevision: 0, release, approvedDigest: digest,
+    audience: { mode: "everyone" }, organizationId: orgId }))
+
+  async function participant(id: string, title: string) {
+    const created = await post({ op: "create", requestId: id, title })
+    expectStatus(created)
+    const ref = text(field(created.body, "ref"), "participant reference")
+    const opened = await post({ op: "open", ref })
+    expectStatus(opened)
+    const sessionId = text(field(opened.body, "sessionId"), "native participant session")
+    const row = sessions.get(ownerKey)?.get(sessionId)
+    assert.ok(row)
+    row.messages = [{ ...followUp, text: `Private ${id} transcript fixture` }]
+    return { wire: { id, ref, name: title, sessionId }, input: { id, ref, name: title }, row }
+  }
+  const lead = await participant("lead", "Draft")
+  const editor = await participant("editor", "Edit")
+  const nativeBefore = structuredClone([lead.row, editor.row])
+  const agents = [owned, shared].sort((a, b) => a.id < b.id ? -1 : 1)
+  const request = { op: "channelOpen", key: "mixed-outline", participants: [lead.input, editor.input], agents: [...agents].reverse() }
+  const start = calls.length
+  const wireCalls = () => calls.slice(start).filter(call => call.url.pathname === cellChannels)
+  const preview = await post(request)
+  expectStatus(preview)
+  const id = text(field(preview.body, "id"), "mixed channel ID")
+  assert.match(id, /^[a-f0-9]{64}$/)
+  assert.deepEqual(preview.body, { op: "channelOpen", id, approved: false, stopped: false, titles: ["Draft", "Edit"] })
+  const wire = { op: "channelOpen", id, grant, participants: [editor.wire, lead.wire], agents }
+  assert.deepEqual(wireCalls().map(call => [call.method, call.owner, call.body]), [["POST", ownerKey, wire]])
+
+  const confirmed = await post({ ...request, participants: [editor.input, lead.input], agents, confirm: true })
+  expectStatus(confirmed)
+  assert.deepEqual(confirmed.body, { op: "channelOpen", id, approved: true, stopped: false, titles: ["Edit", "Draft"] })
+  assert.deepEqual(wireCalls().at(-1)?.body, { ...wire, confirm: true })
+  const reopened = await post(request)
+  expectStatus(reopened)
+  assert.deepEqual(reopened.body, { op: "channelOpen", id, approved: true, stopped: false, titles: ["Draft", "Edit"] })
+  assert.deepEqual(wireCalls().at(-1)?.body, wire)
+
+  const smaller = await post({ ...request, agents: [owned] })
+  expectStatus(smaller)
+  assert.notEqual(field(smaller.body, "id"), id)
+  assert.equal(field(smaller.body, "approved"), false)
+  const singleChat = await post({ ...request, participants: [lead.input], agents: [owned] })
+  expectStatus(singleChat)
+  assert.deepEqual(field(singleChat.body, "titles"), ["Draft"])
+
+  const directory = async (mentionableOnly = false) => {
+    const result = await post({ op: "agents", ...(mentionableOnly && { mentionableOnly }) })
+    expectStatus(result)
+    const entries = field(result.body, "agents")
+    assert.ok(Array.isArray(entries))
+    return new Map(entries.map(entry => [field(entry, "id"), field(entry, "paused")]))
+  }
+  const full = await directory()
+  const listed = await directory(true)
+  for (const { id } of [owned, shared, pausable]) {
+    assert.equal(full.get(id), false)
+    assert.equal(listed.get(id), false)
+  }
+  assert.ok(!full.has(privateAgent.id) && !listed.has(privateAgent.id))
+  assert.equal(full.get(offered.id), false)
+  assert.ok(!listed.has(offered.id))
+  async function rejectRoster(roster: typeof agents, confirm?: true) {
+    const before = wireCalls().length
+    const result = await post({ ...request, agents: roster, confirm })
+    expectStatus(result, 409)
+    assert.deepEqual(result.body, { error: "agent_unavailable" })
+    assert.equal(wireCalls().length, before, "a refused roster must never reach the cell")
+  }
+  const badRosters = [
+    [{ ...owned, name: owned.name.toLowerCase() }],
+    [{ id: createDenTypeId("personalAgent"), name: "Absent checker" }],
+    [privateAgent],
+    [offered],
+  ]
+  for (const roster of badRosters) {
+    await rejectRoster(roster)
+    await rejectRoster(roster, true)
+  }
+
+  expectStatus(await setAutoAdd(true))
+  assert.equal((await directory(true)).get(offered.id), false)
+  expectStatus(await post({ ...request, agents: [offered] }))
+  expectStatus(await setAutoAdd(false))
+  await rejectRoster([offered], true)
+  assert.ok(!(await directory(true)).has(offered.id))
+
+  // A preview does not freeze the name or availability checked at confirmation.
+  const pausedPreview = await post({ ...request, agents: [pausable] })
+  expectStatus(pausedPreview)
+  assert.equal(field(pausedPreview.body, "approved"), false)
+  expectStatus(await send("POST", `/v1/org/personal-agents/${pausable.id}/pause`))
+  assert.equal((await directory(true)).get(pausable.id), true)
+  await rejectRoster([pausable], true)
+  await rejectRoster([pausable])
+  const renamed = { ...shared, name: "Renamed style checker" }
+  expectStatus(await other("PATCH", `${agentPath}/${shared.id}`, { name: renamed.name }))
+  await rejectRoster(request.agents, true)
+  await rejectRoster(request.agents)
+  const refreshed = await post({ ...request, agents: [owned, renamed] })
+  expectStatus(refreshed)
+  assert.notEqual(field(refreshed.body, "id"), id)
+  assert.equal(field(refreshed.body, "approved"), false)
+
+  const callback = (body: object, headers: Record<string, string> = {}) => den.app.request("/v1/internal/cloud-chats/channel-agent", {
+    method: "POST",
+    headers: { authorization: `Bearer ${serviceToken}`, "content-type": "application/json", "x-openwork-chat-owner": ownerKey, ...headers },
+    body: JSON.stringify(body),
+  })
+  const callbackStart = calls.length
+  const address = { id, agentId: owned.id, memberId: owner.memberId, messageId: `msg_${"c".repeat(32)}` }
+  for (const op of ["deliver", "status"]) {
+    const body = { op, ...address }
+    const wrongActor = await callback(body, { "x-openwork-chat-owner": memberKey })
+    assert.equal(wrongActor.status, 403)
+    assert.deepEqual(await wrongActor.json(), { error: "forbidden" })
+    assert.equal((await callback(body, { origin: "https://example.test" })).status, 401)
+    const invalid = await callback({ ...body, text: "A callback carries an address, not a prompt." })
+    assert.equal(invalid.status, 400)
+    assert.deepEqual(await invalid.json(), { error: "invalid_request" })
+  }
+  assert.equal(calls.length, callbackStart, "refused callbacks must not reach the cell")
+
+  assert.ok(wireCalls().every(call => field(call.body, "op") === "channelOpen"))
+  assert.ok(calls.slice(start).filter(call => call.url.pathname !== cellChannels)
+    .every(call => call.method === "GET" && [lead, editor].some(({ wire }) => call.url.pathname === `${cellSession}/${wire.sessionId}`)),
+  "opening a roster can read chat metadata but must not read or write transcripts")
+  assert.deepEqual([lead.row, editor.row], nativeBefore)
+  assert.deepEqual(await standingChats(), standingBefore)
 })
 
 test("turning off Cloud chats hides the chat and its picker without deleting native state", async () => {

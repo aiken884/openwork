@@ -32,10 +32,14 @@ const secrets = {
   resume: checker([{ key: grant, token: callbackToken }]),
   vault: checker([{ key: grantKey, token: apiToken }]),
 }
-const scenarios = ["tool", "stream", "manual", "classic", "default", "lazy"] as const
+const channelIds = { channel: "a", durable: "b", revoked: "c", withdrawn: "d" } as const
+type Channel = keyof typeof channelIds
+const scenarios = ["tool", "stream", "manual", "classic", "default", "lazy", "channel", "durable", "revoked", "withdrawn"] as const
 const scenarioSchema = z.enum(scenarios)
 type Scenario = z.infer<typeof scenarioSchema>
-const sessionId = (scenario: Scenario) => `hs_crash_fixture_${scenario}`
+const channel = (scenario: Scenario): scenario is Channel => Object.hasOwn(channelIds, scenario)
+const sessionId = (scenario: Scenario) => channel(scenario) ? `hs_ac_${channelIds[scenario].repeat(64)}` : `hs_crash_fixture_${scenario}`
+const turnId = (scenario: Scenario) => channel(scenario) ? `msg_${channelIds[scenario].repeat(32)}` : messageId
 const prompt = (scenario: Scenario) => `resume witness: ${scenario}`
 const final = (scenario: Scenario) => `Finished ${scenario}.`
 const origin = (port: number) => `http://127.0.0.1:${port}`
@@ -44,6 +48,7 @@ const mcpPort = modelPort + 1
 const denPort = modelPort + 2
 const resumePort = modelPort + 3
 const lazyPort = modelPort + 4
+const modelAccess = { baseUrl: origin(modelPort), apiKey: modelKey, protocol: "openai" }
 
 const requestSchema = z.object({ messages: z.array(z.object({ role: z.string(), content: z.unknown() })) })
 const turnSchema = z.object({ messageId: z.string(), status: z.string(), error: z.string().nullable() })
@@ -120,13 +125,20 @@ async function localServices(t: TestContext) {
   await listen(t, modelPort, async request => {
     assert.equal(new URL(request.url).pathname, "/chat/completions")
     assert.ok(request.headers.get("authorization") === `Bearer ${modelKey}`, "wrong model authorization")
-    const { messages } = requestSchema.parse(await request.json())
+    const body = await request.json()
+    const { messages } = requestSchema.parse(body)
     const lastUser = messages.findLastIndex(message => message.role === "user")
     const lastPrompt = z.string().parse(messages[lastUser]?.content)
     const scenario = scenarioSchema.parse(lastPrompt.split("\n").at(-1)?.replace("resume witness: ", ""))
     const tools = messages.slice(lastUser + 1).filter(message => message.role === "tool").map(message => message.content)
     const call = records.filter(record => record.scenario === scenario).length + 1
     records.push({ scenario, tools, call })
+    if (channel(scenario)) {
+      assert.equal(request.headers.get("x-openwork-headless-session"), sessionId(scenario))
+      assert.equal(z.object({ model: z.string() }).parse(body).model, "review-model")
+      if (call === 1) return modelStream({ content: "Checking the assignment" })
+      return modelStream({ content: final(scenario) }, "stop")
+    }
     if (scenario === "default" || scenario === "lazy") return modelStream({ content: final(scenario) }, "stop")
     if (scenario === "classic") return modelStream({ content: "Unfinished classic" })
     if (call === 1) {
@@ -171,10 +183,18 @@ async function localServices(t: TestContext) {
       return Response.json({ results: updates.map(update => ({ ...update, status: "ok" })) })
     }
     assert.equal(path, RESUME_EXCHANGE_PATH)
-    const exchange = z.object({ sessionId: z.string(), messageId: z.string(), grant: z.string() }).parse(await request.json())
+    const exchange = z.object({ sessionId: z.string(), messageId: z.string(), grant: z.string(), model: z.string().optional(), modelAccessRequired: z.boolean().optional() }).parse(await request.json())
     assert.ok(exchange.grant === grant, "wrong resume grant")
     exchanges.push({ sessionId: exchange.sessionId, messageId: exchange.messageId })
-    return Response.json({ mcpToken: renewedToken, expiresAt: new Date(Date.now() + 3_600_000).toISOString(), readOnly: false })
+    if (exchange.sessionId.startsWith("hs_ac_")) {
+      assert.equal(exchange.model, "review-model")
+      assert.equal(exchange.modelAccessRequired, true)
+      if (exchange.sessionId === sessionId("revoked") || exchange.sessionId === sessionId("withdrawn")) {
+        return Response.json({ error: "grant_revoked" }, { status: 403 })
+      }
+    }
+    return Response.json({ mcpToken: renewedToken, expiresAt: new Date(Date.now() + 3_600_000).toISOString(), readOnly: false,
+      ...(exchange.modelAccessRequired ? { modelAccess } : {}) })
   })
   return { records, toolsCalled, exchanges, connections }
 }
@@ -249,8 +269,9 @@ function http(port: number) {
     },
     async send(scenario: Scenario, resumeGrant?: string, resent = false) {
       const response = await call(scenario, "/turns", "POST", {
-        messageId, prompt: resent ? "Do not replace the stored prompt" : prompt(scenario),
-        credentials: { agentChatToken: resent ? callerToken : agentChatToken, ...(resumeGrant ? { resumeGrant } : {}) },
+        messageId: turnId(scenario), prompt: resent ? "Do not replace the stored prompt" : prompt(scenario),
+        ...(channel(scenario) ? { model: "review-model" } : {}),
+        credentials: { agentChatToken: resent ? callerToken : agentChatToken, ...(resumeGrant ? { resumeGrant } : {}), ...(channel(scenario) ? { modelAccess } : {}) },
       })
       assert.equal(response.status, 202)
       return sentSchema.parse(await response.json())
@@ -398,6 +419,51 @@ test("Node recovers killed Pi tool and stream turns automatically and isolates m
   const hexControl = control.map(value => Buffer.from(value).toString("hex")).join(" ")
   assert.deepEqual(namesOfLeakedSecrets(Buffer.from(control.join(" "))), Object.keys(secrets))
   assert.deepEqual(namesOfLeakedSecrets(Buffer.from(hexControl)), Object.keys(secrets))
+})
+
+test("interrupted exchanges resume only with matching agent and model credentials on both engines", { timeout: 30_000 }, async t => {
+  const dir = directory()
+  const { records, exchanges, connections } = await localServices(t)
+  const server = await start(t, dir, resumePort, "channel-first")
+  const api = http(resumePort)
+  const all = ["channel", "durable", "revoked", "withdrawn"] as const
+  const metadata = (scenario: Channel, expectedOwner = owner) =>
+    api.call(scenario, `/turns/${turnId(scenario)}/status?expectedOwner=${expectedOwner}`)
+  for (const scenario of all) {
+    const put = await api.put(scenario, scenario === "durable" || scenario === "withdrawn")
+    assert.equal(put.status, 201)
+    assert.equal((await put.json()).channelMessaging, true)
+    await untilText(api, scenario, "Checking the assignment")
+    assert.equal((await metadata(scenario, "someone_else")).status, 404)
+    assert.deepEqual(await (await metadata(scenario)).json(), { profile: "agent_chat", messageId: turnId(scenario), status: "running" })
+    assert.equal((await api.send(scenario, grant, true)).state, "already_present")
+  }
+  assert.equal(records.length, 4)
+  assert.deepEqual(exchanges, [])
+  await server.stop("SIGKILL")
+  scan(dir)
+  connections.length = 0
+  const restarted = await start(t, dir, resumePort, "channel-again")
+  await until("four exact-message grant decisions", () => exchanges.length >= 4 ? true : undefined)
+  for (const scenario of all) {
+    const allowed = scenario === "channel" || scenario === "durable"
+    if (allowed) {
+      const view = await completed(api, scenario)
+      assert.equal(view.finalAssistantText, final(scenario))
+      assert.deepEqual(view.messages.map(m => m.role), ["user", "assistant"])
+      assert.equal(view.messages[0].text, prompt(scenario))
+    }
+    assert.equal((await api.send(scenario, grant, true)).state, "already_present")
+    assert.deepEqual(await (await metadata(scenario)).json(), {
+      messageId: turnId(scenario), profile: "agent_chat", status: allowed ? "completed" : "interrupted",
+    })
+    assert.deepEqual(records.filter(record => record.scenario === scenario).map(record => record.call), allowed ? [1, 2] : [1])
+  }
+  assert.deepEqual(exchanges.toSorted((a, b) => a.sessionId.localeCompare(b.sessionId)),
+    all.map(scenario => ({ sessionId: sessionId(scenario), messageId: turnId(scenario) })))
+  assert.deepEqual([...new Set(connections)], ["renewed"])
+  await restarted.stop("SIGTERM")
+  scan(dir)
 })
 
 test("the Node server does not load Pi until the first durable turn", { timeout: 15_000 }, async t => {

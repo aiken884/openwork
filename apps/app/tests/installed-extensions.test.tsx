@@ -1199,16 +1199,93 @@ function channelButton(text: string) {
   return button;
 }
 
-function allowChannel() {
+function trustedClick(button: HTMLButtonElement) {
   // Happy DOM cannot produce a hardware click. Simulate trust only for this host-button event.
   const click = new MouseEvent("click", { bubbles: true, cancelable: true });
   Object.defineProperty(click, "isTrusted", { value: true });
-  channelButton("Allow messages").dispatchEvent(click);
+  button.dispatchEvent(click);
+}
+
+function allowChannel() {
+  trustedClick(channelButton("Allow messages"));
 }
 
 function openChannelReply(approved = false, id = channelId) {
   return Response.json({ op: "channelOpen", id, stopped: false, approved, titles: channelTitles });
 }
+
+test("a host picker preserves exact agent identity and selecting a person starts no work", async () => {
+  const first = { id: `pga_${"1".repeat(26)}`, name: "Editor" };
+  const second = { id: `pga_${"2".repeat(26)}`, name: "Editor" };
+  const paused = { id: `pga_${"3".repeat(26)}`, name: "Reviewer" };
+  const agents = [first, second, paused].map(agent => ({ ...agent, summary: "", paused: agent.id === paused.id }));
+  const { selected, sessions, channels, bodies } = await channelBinding(body => {
+    if (body.op === "agents") return Response.json({ op: "agents", agents });
+    if (body.op === "channelOpen") return Response.json({
+      op: "channelOpen", id: channelId, approved: body.confirm === true, stopped: false, titles: channelTitles.slice(0, 1),
+    });
+    throw new Error("Choosing agents must not start a chat or an assignment.");
+  });
+  const pick = channels.pickAgents;
+  if (!pick) throw new Error("Missing Personal Agent picker");
+  try {
+    expect(await sessions.agents()).toEqual(agents);
+    let choosing!: ReturnType<typeof pick>;
+    await act(async () => { choosing = pick({ selected: [first.id, paused.id] }); });
+    const dialog = document.querySelector('[role="dialog"]');
+    if (!dialog) throw new Error("Missing Personal Agent dialog");
+    expect(host.contains(dialog)).toBe(false);
+    const rows = [...dialog.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]')];
+    expect(rows.map(row => row.getAttribute("aria-checked"))).toEqual(["true", "false", "false"]);
+    expect(rows[0].textContent).toContain(first.id);
+    expect(rows[1].textContent).toContain(second.id);
+    expect(rows[2].disabled).toBe(true);
+    await act(async () => rows[1].click());
+    expect(rows[1].getAttribute("aria-checked")).toBe("false");
+    await act(async () => { trustedClick(rows[0]); trustedClick(rows[1]); });
+    await act(async () => trustedClick(channelButton("Use selection")));
+    expect(await choosing).toEqual([second]);
+    expect(bodies).toEqual([
+      { op: "agents", memberId: actor.memberId },
+      { op: "agents", memberId: actor.memberId, mentionableOnly: true },
+    ]);
+    const roster = { key: "joint", participants: channelRoster().participants.slice(0, 1), agents: [{ ...second }] };
+    const expected = structuredClone({ op: "channelOpen", memberId: actor.memberId, ...roster });
+    let opening!: ReturnType<typeof channels.open>;
+    await act(async () => { opening = channels.open(roster); });
+    roster.agents[0].id = first.id;
+    const consent = document.querySelector('[role="dialog"]')?.textContent;
+    expect(consent).toContain("Verified Personal Agents");
+    expect(consent).toContain(channelTitles[0]);
+    expect(consent).toContain(second.id);
+    expect(consent).not.toContain(first.id);
+    await act(async () => allowChannel());
+    expect(await opening).toEqual({ id: channelId, stopped: false });
+    expect(bodies.slice(2)).toEqual([expected, { ...expected, confirm: true }]);
+  } finally {
+    await act(async () => selected.dispose());
+  }
+});
+
+test("cancel and teardown discard the Personal Agent selection without opening an exchange", async () => {
+  const { selected, channels, bodies } = await channelBinding(() => Response.json({ op: "agents", agents: [] }));
+  const pick = channels.pickAgents;
+  if (!pick) throw new Error("Missing Personal Agent picker");
+  try {
+    let choosing!: ReturnType<typeof pick>;
+    await act(async () => { choosing = pick(); });
+    expect(document.querySelector('[role="dialog"]')?.textContent).toContain("No Personal Agents are available.");
+    await act(async () => channelButton("Cancel").click());
+    expect(await choosing).toBeNull();
+    await act(async () => { choosing = pick(); void choosing.catch(() => {}); });
+    await act(async () => selected.dispose());
+    expect(await choosing.catch(() => null)).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(bodies.map(body => body.op)).toEqual(["agents", "agents"]);
+  } finally {
+    await act(async () => selected.dispose());
+  }
+});
 
 test("session messaging asks once in the host, confirms the reviewed roster without user activation, and supports read and stop", async () => {
   const roster = channelRoster();

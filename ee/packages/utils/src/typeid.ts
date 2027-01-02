@@ -330,9 +330,7 @@ const typeIdWithTimestamp = <const T extends IdTypePrefixNames>(
     throw new Error(`Invalid timestamp: expected non-negative number, got ${msecs}`)
   }
 
-  const uuid = uuidv7({ msecs })
-  const prefix = idTypesMapNameToPrefix[typeName]
-  return TypeID.fromUUID(prefix, uuid).toString() as TypeId<T>
+  return createDenTypeIdFromUuid(typeName, uuidv7({ msecs }))
 }
 
 const getColumnLength = <const T extends IdTypePrefixNames>(typeName: T) =>
@@ -352,6 +350,10 @@ export const typeId = {
 
 export function createDenTypeId<TName extends DenTypeIdName>(name: TName): DenTypeId<TName> {
   return typeId.generator(name)
+}
+
+export function createDenTypeIdFromUuid<TName extends DenTypeIdName>(name: TName, uuid: string): DenTypeId<TName> {
+  return normalizeDenTypeId(name, TypeID.fromUUID(idTypesMapNameToPrefix[name], uuid).toString())
 }
 
 export function normalizeDenTypeId<TName extends DenTypeIdName>(

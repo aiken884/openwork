@@ -4,6 +4,9 @@ import { filterComputerPickerRows, type ComputerPickerRow } from "./computer-pic
 import type { ExtensionItem } from "@/react-app/kernel/modules/extension-items";
 import type { ComposerMentionKind } from "./mention-encoding";
 import { filterSessionReferenceCandidates } from "./session-reference-search";
+import { filterPersonalAgentCandidates, type PersonalAgentMentionCandidate } from "@/react-app/kernel/personal-agent-candidates";
+
+export { filterPersonalAgentCandidates, type PersonalAgentMentionCandidate };
 
 export type MentionItem = {
   id: string;
@@ -11,13 +14,6 @@ export type MentionItem = {
   value: string;
   label: string;
   description?: string;
-};
-
-export type PersonalAgentMentionCandidate = {
-  id: string;
-  name: string;
-  routineCount?: number;
-  paused?: boolean;
 };
 
 export type ComputerMentionSuggestion = { id: string; kind: "computer-target"; row: ComputerPickerRow };
@@ -47,16 +43,6 @@ export function filterMentionItems(items: MentionItem[], query: string, limit = 
   return query
     ? fuzzysort.go(query, items, { keys: ["label"], limit }).map((entry) => entry.obj)
     : items.slice(0, limit);
-}
-
-export function filterPersonalAgentCandidates(
-  agents: readonly PersonalAgentMentionCandidate[],
-  query: string,
-  limit = 4,
-): PersonalAgentMentionCandidate[] {
-  const trimmed = query.trim();
-  if (!trimmed) return agents.slice(0, limit);
-  return fuzzysort.go(trimmed, agents, { keys: ["name"], limit }).map((entry) => entry.obj);
 }
 
 export function extensionItemSuggestions(items: readonly ExtensionItem[], query: string, limit = 4): MentionSuggestion[] {

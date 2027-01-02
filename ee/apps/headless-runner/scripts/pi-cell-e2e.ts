@@ -43,6 +43,8 @@ const modelVisits: Array<{ label: string; generation: number; output?: string }>
 const finals = new Set<string>()
 const heldTools = new Map<string, () => void>()
 const errors: string[] = []
+const channelTurns = new Map<string, { session: string; message: string; owner: string }>()
+const verifiedTurns = new Set<string>()
 let heldModel: ServerResponse | undefined
 let child: ChildProcess | undefined
 let generation = 0
@@ -163,6 +165,16 @@ const mcp = createMcpHandler(() => {
 }, { legacy: "stateless" })
 const handleMcp = getRequestListener(async (request) => {
   const auth = request.headers.get("authorization")
+  const turn = channelTurns.get(auth ?? "")
+  if (turn) {
+    const result = await channelStatus(turn.session, turn.message, turn.owner)
+    const data = await result.json()
+    if (result.status !== 200 || !z.strictObject({
+      profile: z.literal("agent_chat"), messageId: z.literal(turn.message), status: z.literal("running"),
+    }).safeParse(data).success) return new Response("inactive", { status: 403 })
+    verifiedTurns.add(turn.message)
+    return mcp.fetch(request)
+  }
   assert.ok(auth === `Bearer ${agentChatToken}` || auth === `Bearer ${refreshedToken}`, "mock MCP auth mismatch")
   return mcp.fetch(request)
 })
@@ -329,6 +341,15 @@ function api(path: string, method = "GET", data?: object) {
   cellRequests++
   return fetch(`${origin}${path}`, { method, headers: { authorization: `Bearer ${apiToken}`, [ownerHeader]: owner, ...(data ? { "content-type": "application/json" } : {}) }, ...(data ? { body: JSON.stringify(data) } : {}), signal: AbortSignal.timeout(10_000) })
 }
+function channelApi(path: string, method = "GET", data?: object) {
+  return fetch(`${origin}${path}`, {
+    method, headers: { authorization: `Bearer ${apiToken}`, ...(data ? { "content-type": "application/json" } : {}) },
+    ...(data ? { body: JSON.stringify(data) } : {}), signal: AbortSignal.timeout(10_000),
+  })
+}
+function channelStatus(sessionId: string, messageId: string, expectedOwner: string) {
+  return channelApi(`${sessionPath(sessionId)}/turns/${messageId}/status?${new URLSearchParams({ expectedOwner })}`)
+}
 async function create(id: string, pi = true) {
   const response = await expectStatus(await api(sessionPath(id), "PUT", { title: "Test chat", profile: "agent_chat", owner, ...(pi ? { engine: "pi-durable" } : {}) }), 201)
   assert.equal(sessionSchema.parse(await response.json()).engine, pi ? "pi-durable" : undefined)
@@ -385,6 +406,37 @@ async function main() {
   })) return
 
   const normal = dedicated()
+  for (const pi of [false, true]) {
+    const label = pi ? "channel-pi" : "channel-classic"
+    await step(`${label} authenticated session cell`, async () => {
+      const session = `hs_ac_${randomBytes(32).toString("hex")}`
+      const message = `msg_${randomBytes(16).toString("hex")}`
+      const owner = "agent-chat:test-org:test-member"
+      const token = `fixture-${label}`
+      channelTurns.set(`Bearer ${token}`, { session, message, owner })
+      const created = await expectStatus(await channelApi(sessionPath(session), "PUT", {
+        profile: "agent_chat", owner, ...(pi ? { engine: "pi-durable" } : {}),
+      }), 201)
+      z.object({ channelMessaging: z.literal(true) }).parse(await created.json())
+      const submit = async () => expectStatus(await channelApi(`${sessionPath(session)}/turns`, "POST", {
+        messageId: message, prompt: `[case:${label}]`, credentials: { agentChatToken: token },
+      }), 202)
+      await (await submit()).body?.cancel()
+      await eventually(`${label} to finish`, async () => {
+        const response = await expectStatus(await channelStatus(session, message, owner), 200)
+        const { status } = z.strictObject({
+          profile: z.literal("agent_chat"), messageId: z.literal(message), status: z.string(),
+        }).parse(await response.json())
+        if (status === "failed") throw new Error("agent could not authenticate its running turn")
+        return status === "completed"
+      })
+      assert.ok(verifiedTurns.has(message))
+      assert.equal((await channelStatus(session, message, "another-owner")).status, 404)
+      z.object({ state: z.literal("already_present") }).parse(await (await submit()).json())
+      assert.equal(modelVisits.filter(visit => visit.label === label).length, 1)
+      return "checked the running turn during tool setup, rejected another owner and deduplicated a retry"
+    })
+  }
   await step("Pi turn, tool transcript, heartbeat, and ordered follow-up", async () => {
     await create(normal)
     assert.equal((await idle(normal)).piLoaded, false)

@@ -83,8 +83,10 @@ declare module "@openwork/ui/modules" {
     inReplyTo?: string
     state: "queued" | "delivered" | "replied" | "failed" | "stopped"
   }
+  export type ExtensionChannelAgent = { id: string; name: string }
   export type ExtensionSessionChannels = {
-    open(input: { key: string; participants: ExtensionSessionParticipant[] }): Promise<{ id: string; stopped: boolean }>
+    open(input: { key: string; participants: ExtensionSessionParticipant[]; agents?: ExtensionChannelAgent[] }): Promise<{ id: string; stopped: boolean }>
+    pickAgents?(input?: { selected?: string[] }): Promise<ExtensionChannelAgent[] | null>
     read(id: string, options?: { after?: number; signal?: AbortSignal }): Promise<{
       id: string
       stopped: boolean

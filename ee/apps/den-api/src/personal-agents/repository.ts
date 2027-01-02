@@ -21,7 +21,7 @@ import { db } from "../db.js"
 import { readSubjectToolPolicies, readSubjectToolPolicy, replaceSubjectToolPolicy } from "../tool-permissions/rules.js"
 import { peopleMemberCondition } from "../setup-agent-members.js"
 import { canManagePersonalAgent, organizationAllowsPersonalAgentSharing, personalAgentAccessRows, personalAgentPeople, personOrUnknown, PERSONAL_AGENT_SHARING_ADMINS_ONLY, type PersonalAgentAccess, type PersonalAgentCaller, type PersonalAgentTransaction } from "./access.js"
-import { EMPTY_PERSONAL_AGENT_AUDIENCE, personalAgentAudiences } from "./audience.js"
+import { personalAgentListing } from "./audience.js"
 import { removeArchivedAgentSlackChannels } from "./slack-channels.js"
 import { archiveAgentMember, ensurePersonalAgentMember, insertAgentMemberRow, syncAgentMemberConnectionGrantsInTransaction } from "./agent-member.js"
 import { deletePersonalAgentLoans } from "./share-cleanup.js"
@@ -140,21 +140,16 @@ async function details(rows: Awaited<ReturnType<typeof personalAgentAccessRows>>
   }))
   const agents = provisioned.map(({ agent }) => agent)
   const ids = agents.map((agent) => agent.id)
-  const [revisions, shares, routines, requests, audiences, chats, sharingAllowed, toolPolicies] = await Promise.all([
+  const [revisions, shares, routines, requests, listing, sharingAllowed, toolPolicies] = await Promise.all([
     db.$primary.select().from(PersonalAgentRevisionTable)
       .where(inArray(PersonalAgentRevisionTable.id, agents.map((agent) => agent.current_revision_id))),
     sharesFor(caller.organizationId, ids),
     personalAgentRoutineSummaries(ids, caller.memberId),
     openPersonalAgentRequestCounts(caller, ids),
-    personalAgentAudiences(caller.organizationId, ids),
-    db.$primary.selectDistinct({ id: PersonalAgentChatTable.agent_id }).from(PersonalAgentChatTable).where(and(
-      eq(PersonalAgentChatTable.organization_id, normalizeDenTypeId("organization", caller.organizationId)),
-      eq(PersonalAgentChatTable.member_id, caller.memberId), inArray(PersonalAgentChatTable.agent_id, ids),
-    )),
+    personalAgentListing(caller, ids),
     organizationAllowsPersonalAgentSharing(caller),
     readSubjectToolPolicies(caller.organizationId, "agent", ids),
   ])
-  const withChat = new Set(chats.map((chat) => chat.id))
   const revisionById = new Map(revisions.map((revision) => [revision.id, revision]))
   const [people, spend] = await Promise.all([
     personalAgentPeople(caller.organizationId, [...agents.map((agent) => agent.owner_member_id), ...shares.map((share) => share.member_id)]),
@@ -170,15 +165,14 @@ async function details(rows: Awaited<ReturnType<typeof personalAgentAccessRows>>
     if (!revision || !usage) throw new Error("personal_agent_detail_not_found")
     const agentShares = shares.filter((share) => share.agent_id === agent.id)
     const agentRoutines = routines.get(agent.id) ?? []
-    const audience = audiences.get(agent.id) ?? EMPTY_PERSONAL_AGENT_AUDIENCE
+    const { audience, listed } = listing(agent.id, directlyListed, teamIds)
     return {
       agent: mapAgent(agent), revision: mapRevision(revision, toolPolicies.get(agent.id) ?? EMPTY_PERSONAL_AGENT_TOOL_POLICY), routineCount: agentRoutines.length,
       role, owner: personOrUnknown(people, agent.owner_member_id),
       sharedWith: agentShares.map((share) => ({ ...personOrUnknown(people, share.member_id), role: share.role, createdAt: share.created_at.toISOString() })),
       routines: agentRoutines, spend: usage, openRequestCount: requests.get(agent.id) ?? 0,
       audience, canShare: canManagePersonalAgent(role) && sharingAllowed,
-      listed: directlyListed || withChat.has(agent.id) || audience.autoAddOrganization
-        || audience.teams.some((team) => team.autoAdd && teamIds.has(team.teamId)),
+      listed,
     }
   })
 }

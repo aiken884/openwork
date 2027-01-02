@@ -1,4 +1,5 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client"
+import { isChannelAgentSession } from "@openwork-ee/headless-protocol"
 import timers from "node:timers/promises"
 import { z } from "zod"
 import { fileName, readToolFile } from "./tool-files.js"
@@ -6,6 +7,7 @@ import type { ToolApp, ToolDocument, ToolImage, ToolResult, ToolSpec } from "./t
 
 export type ToolSession = {
   tools: ToolSpec[]
+  authorizeChannelComputer?(signal: AbortSignal): Promise<boolean>
   call(name: string, input: Record<string, unknown>, signal: AbortSignal): Promise<ToolResult>
   close(): Promise<void>
 }
@@ -137,11 +139,26 @@ const toolList = z.object({
         description: z.string().optional(),
         inputSchema: z.record(z.string(), z.unknown()),
         annotations: z.object({ readOnlyHint: z.boolean().optional() }).loose().optional().catch(undefined),
+        _meta: z.object({ "openwork/channelComputer": z.boolean().optional() }).optional().catch(undefined),
       })
       .loose(),
   ),
   nextCursor: z.string().optional(),
 })
+
+const grantsComputer = (page: z.infer<typeof toolList>) => page.tools.some(tool =>
+  tool.name === "search_capabilities" && tool._meta?.["openwork/channelComputer"] === true)
+
+export function agentComputerAvailable(sessionId: string, tools?: ToolSession | null) {
+  return !isChannelAgentSession(sessionId) || !!tools?.authorizeChannelComputer
+}
+
+export async function agentComputerAuthorized(sessionId: string, tools: ToolSession | null, signal: AbortSignal) {
+  if (!isChannelAgentSession(sessionId)) return true
+  const allowed = await tools?.authorizeChannelComputer?.(signal).catch(() => false)
+  signal.throwIfAborted()
+  return allowed === true
+}
 
 const AGENT_CHAT_TOOLS = [
   "search_capabilities",
@@ -153,8 +170,9 @@ const AGENT_CHAT_TOOLS = [
   "read_app",
   "update_app",
 ]
+const AGENT_CHAT_PEER_TOOLS = new Set(["message_peer", "reply_to_peer"])
 
-export const isAgentChatTool = (name: string) => AGENT_CHAT_TOOLS.includes(name)
+export const isAgentChatTool = (name: string) => AGENT_CHAT_TOOLS.includes(name) || AGENT_CHAT_PEER_TOOLS.has(name)
 
 function retryAfterMs(value: string | null) {
   if (!value) return 0
@@ -212,20 +230,30 @@ function toolSubscription(client: Client, signal: AbortSignal, changed: () => vo
 }
 
 export function agentChatMcpConnector(origin: string): McpConnector {
-  return remoteMcpConnector({
+  return connectRemoteMcp({
     url: new URL("/mcp/agent-chat", origin).toString(),
-    allowlist: AGENT_CHAT_TOOLS,
     reservedNames: new Set(),
     refuseRedirects: true,
+    agentChat: true,
+    acceptsTool: isAgentChatTool,
   })
 }
 
-export function remoteMcpConnector(options: {
+type RemoteMcpOptions = {
   url: string
-  allowlist: string[]
   reservedNames: ReadonlySet<string>
   refuseRedirects?: boolean
-}): McpConnector {
+}
+
+export function remoteMcpConnector(options: RemoteMcpOptions & { allowlist: string[] }): McpConnector {
+  return connectRemoteMcp({
+    ...options,
+    reservedNames: new Set([...options.reservedNames, ...AGENT_CHAT_PEER_TOOLS]),
+    acceptsTool: name => !AGENT_CHAT_PEER_TOOLS.has(name) && (!options.allowlist.length || options.allowlist.includes(name)),
+  })
+}
+
+function connectRemoteMcp(options: RemoteMcpOptions & { acceptsTool: (name: string) => boolean; agentChat?: boolean }): McpConnector {
   return async ({ token, signal, onToolsChanged }) => {
     const client = new Client({ name: "openwork-headless-runner", version: "0.1.0" }, {
       versionNegotiation: { mode: "auto" },
@@ -247,6 +275,7 @@ export function remoteMcpConnector(options: {
     const tools: ToolSpec[] = []
     const byModelName = new Map<string, string>()
     const taken = new Set(options.reservedNames)
+    let authorizeChannelComputer: ToolSession["authorizeChannelComputer"]
     try {
       await client.connect(transport, { signal: connectSignal, timeout: CONNECT_TIMEOUT_MS })
       let cursor: string | undefined
@@ -254,8 +283,13 @@ export function remoteMcpConnector(options: {
         const page = toolList.parse(
           await client.listTools(cursor ? { cursor } : undefined, { signal: connectSignal, timeout: CONNECT_TIMEOUT_MS }),
         )
+        if (options.agentChat && grantsComputer(page)) {
+          authorizeChannelComputer = async callSignal => grantsComputer(toolList.parse(
+            await client.listTools(undefined, { signal: callSignal, timeout: CONNECT_TIMEOUT_MS }),
+          ))
+        }
         for (const tool of page.tools) {
-          if (options.allowlist.length && !options.allowlist.includes(tool.name)) continue
+          if (!options.acceptsTool(tool.name)) continue
           const name = modelToolName(tool.name, taken)
           taken.add(name)
           byModelName.set(name, tool.name)
@@ -276,6 +310,7 @@ export function remoteMcpConnector(options: {
     void subscription?.watch().catch(() => undefined)
     return {
       tools,
+      ...(authorizeChannelComputer ? { authorizeChannelComputer } : {}),
       async call(name, input, callSignal) {
         const original = byModelName.get(name)
         if (!original) return { output: `Unknown tool: ${name}`, isError: true }

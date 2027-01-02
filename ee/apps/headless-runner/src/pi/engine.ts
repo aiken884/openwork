@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context"
 import type { ImageContent } from "@earendil-works/pi-ai"
 import { createRegistry, defineExtension, Harness, InboxDoc, LiveDoc, type CommitObservation, type CommitPublication, type Conversation, type Extension, type LiveState, type Registry, type RegistryReader, type Storage, type SubmissionId, type SubmissionRecord, type UserInput } from "@earendil-works/pi-durable"
 import { z } from "zod"
-import { isAgentChatTool, type ToolSession } from "../mcp.js"
+import { agentComputerAvailable, isAgentChatTool, type ToolSession } from "../mcp.js"
 import { createModelAdapter, ModelError } from "../model.js"
 import { agentChatSystem, attachmentNote, MAX_QUEUED_PER_SESSION, MCP_CONNECT_RETRY_MS, sentAt, type SendInput, type SendResult } from "../runner.js"
 import { asAttachment } from "../saved-files.js"
@@ -460,7 +460,9 @@ export class PiEngine implements Engine {
       return
     }
     if (job.failure) lane.projection.noteOutcome(job.turn.messageId, job.failure)
-    const session = this.options.store.getSession(lane.session.id) ?? lane.session
+    const saved = this.options.store.getSession(lane.session.id) ?? lane.session
+    const session = saved.computer && !agentComputerAvailable(saved.id, job.mcp)
+      ? { ...saved, computer: false, desktop: false } : saved
     const { registry, root } = lane
     const system = this.system(session)
     if (system !== lane.system && root) {

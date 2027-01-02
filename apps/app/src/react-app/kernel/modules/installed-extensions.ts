@@ -4,7 +4,7 @@ import * as ReactDOM from "react-dom";
 import * as modules from "@openwork/ui/modules";
 import {
   CHANNEL_FRAME_TYPE, extensionCatalog, extensionInvocation, extensionSessionAsk, extensionSessionCreate, extensionSessionFollowUp, extensionSessionRequest, extensionSessionResult, extensionSnapshot, sha256, verifyExtensionRelease,
-  extensionGuideQuery, extensionGuideResponse, extensionSessionChannelOpen, matchingGuide,
+  extensionChannelAgent, extensionGuideQuery, extensionGuideResponse, extensionSessionChannelOpen, matchingGuide,
   type ExtensionCatalog, type ExtensionPin, type MediaAccess,
 } from "@openwork/types/extensions";
 import { z } from "zod";
@@ -15,6 +15,7 @@ import { servicePeers } from "./extension-services";
 import { workspaceHooks } from "./workspace-hooks";
 import { WorkspaceSharing } from "./workspace-sharing";
 import { GuestReview } from "./workspace-guest-review";
+import { pickChannelAgents } from "./channel-agent-picker";
 import { mediaAccess } from "./media-access";
 import { beginPermissionPrompt, confirmChat, confirmSessionChannel } from "./media-consent";
 import { savedConsent } from "./media-memory";
@@ -30,6 +31,8 @@ const contributions = z.strictObject({
 const channelTitle = z.string().min(1).max(200).regex(/^[^\p{Cc}\p{Zl}\p{Zp}\u202A-\u202E\u2066-\u2069\ud800-\udfff]+$/u)
   .refine(title => title.trim().length > 0);
 const channelReadOptions = z.strictObject({ after: z.int().nonnegative().optional(), signal: z.instanceof(AbortSignal).optional() }).optional();
+const channelPickOptions = z.strictObject({ selected: z.array(extensionChannelAgent.shape.id).max(15).optional() }).optional();
+const pickedChannelAgents = z.array(extensionChannelAgent).max(15);
 type Call = (operation: string, input: unknown, options?: { signal?: AbortSignal; request?: string }) => Promise<unknown>;
 type Activate = (host: typeof peers, call: Call) => Promise<unknown>;
 type Client = Pick<DenClient, "requestOrganization">;
@@ -271,10 +274,37 @@ export function extensionSession(client: Client, organizationId: string, userId:
             if (result.op !== "computers") throw unavailable();
             return result.computers;
           };
+          const listAgents = async (requestSignal?: AbortSignal, mentionableOnly?: true) => {
+            const effective = requestSignal ? AbortSignal.any([signal, requestSignal]) : signal;
+            begin(effective);
+            const result = await requestChat({ op: "agents", memberId, ...(mentionableOnly ? { mentionableOnly } : {}) }, requestSignal);
+            if (result.op !== "agents") throw unavailable();
+            return result.agents;
+          };
           sessions = navigate => ({
             storageKey,
             supportsFinalText: true,
             channels: {
+              pickAgents: input => track(async () => {
+                begin(signal);
+                const { selected = [] } = channelPickOptions.parse(input) ?? {};
+                const closePrompt = beginPermissionPrompt();
+                if (!closePrompt) throw new Error("Finish the current permission request first.");
+                try {
+                  const listed = await listAgents(signal, true);
+                  begin(signal);
+                  if (new Set(listed.map(agent => agent.id)).size !== listed.length) throw unavailable();
+                  const agents = listed.filter(({ id, name }) => extensionChannelAgent.safeParse({ id, name }).success);
+                  const available = new Map(agents.filter(agent => !agent.paused).map(agent => [agent.id, agent.name]));
+                  const result = await pickChannelAgents({ agents, selected: [...new Set(selected)].filter(id => available.has(id)), signal });
+                  begin(signal);
+                  if (result === null) return null;
+                  const picked = pickedChannelAgents.parse(result);
+                  if (new Set(picked.map(agent => agent.id)).size !== picked.length ||
+                      picked.some(({ id, name }) => available.get(id) !== name)) throw unavailable();
+                  return picked;
+                } finally { closePrompt(); }
+              }),
               open: input => track(async () => {
                 begin(signal);
                 const channel = extensionSessionChannelOpen.parse(input);
@@ -290,7 +320,7 @@ export function extensionSession(client: Client, organizationId: string, userId:
                 if (!closePrompt) throw new Error("Finish the current permission request first.");
                 try {
                   const participants = channel.participants.map(({ name, description }, i) => ({ name, description, title: preview.titles[i] }));
-                  const allowed = await confirmSessionChannel(pin.name, purpose, participants, signal);
+                  const allowed = await confirmSessionChannel(pin.name, purpose, participants, signal, channel.agents);
                   begin(signal);
                   if (!allowed) throw new Error("Chat messaging cancelled.");
                   const result = await requestChat({ ...request, confirm: true });
@@ -388,11 +418,7 @@ export function extensionSession(client: Client, organizationId: string, userId:
               return listComputers(options?.signal);
             },
             async agents(options) {
-              const effective = options?.signal ? AbortSignal.any([signal, options.signal]) : signal;
-              begin(effective);
-              const result = await requestChat({ op: "agents", memberId }, options?.signal);
-              if (result.op !== "agents") throw unavailable();
-              return result.agents;
+              return listAgents(options?.signal);
             },
             ask: (agentId, input, options) => track(async () => {
               const effective = options?.signal ? AbortSignal.any([signal, options.signal]) : signal;

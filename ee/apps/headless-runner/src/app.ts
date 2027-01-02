@@ -16,7 +16,8 @@ import { FILE_LIMITS, isMemoryPath, normalizePath } from "./files.js"
 import { localMemory, MemoryUnavailableError, type MemoryResolver } from "./memory.js"
 import type { Runner, SendResult } from "./runner.js"
 import { scopedCatalogResponse } from "./model-catalog.js"
-import { agentChatProfileSchema, HEADLESS_MAX_PROMPT_CHARS, type HeadlessModelAccess } from "@openwork-ee/headless-protocol"
+import { agentChatProfileSchema, HEADLESS_MAX_PROMPT_CHARS, isChannelAgentSession, type HeadlessModelAccess } from "@openwork-ee/headless-protocol"
+import { SELF_RESUMED_ERRORS } from "./self-resume.js"
 import { modelProbeResponse, type ModelProbe } from "./model-probe.js"
 import { engineSchema, PI_ENGINE, type Engine } from "./pi/contract.js"
 import { CONVERSATION_TABLES, sqlRow, storedEngineOf, type Session, type SessionInput, type StoredMessage, type Store, type Turn } from "./store.js"
@@ -329,11 +330,27 @@ export function createApp(input: {
     if (!resolved.ok) return c.json({ error: resolved.error }, 400)
     try {
       const { session, created } = store.putSession(id.data, resolved.input)
+      if (session.profile === "agent_chat" && isChannelAgentSession(session.id)) {
+        return c.json({ ...session, channelMessaging: true }, created ? 201 : 200)
+      }
       return c.json(session, created ? 201 : 200)
     } catch (error) {
       if (error instanceof Error && error.message === "engine_cleanup_pending") return c.json({ error: error.message }, 409)
       throw error
     }
+  })
+
+  app.get("/v1/sessions/:id/turns/:messageId/status", async (c) => {
+    const session = store.getSession(c.req.param("id"))
+    const messageId = messageIdSchema.safeParse(c.req.param("messageId"))
+    if (session?.profile !== "agent_chat" || !session.owner || session.owner !== c.req.query("expectedOwner") || !messageId.success) {
+      return c.json({ error: "unknown_session" }, 404)
+    }
+    const turn = await storage.turnMetadata(session.id, messageId.data)
+    if (turn?.profile !== "agent_chat" || turn.kind !== undefined) return c.json({ error: "unknown_turn" }, 404)
+    const recovering = isChannelAgentSession(session.id) && turn.status === "interrupted" &&
+      SELF_RESUMED_ERRORS.some(reason => reason === turn.error) && store.resumeGrantOf(session.id, turn.messageId)
+    return c.json({ messageId: turn.messageId, profile: turn.profile, status: recovering ? "queued" : turn.status })
   })
 
   app.get("/v1/sessions/:id", async (c) => {
@@ -645,6 +662,14 @@ export function createApp(input: {
     const engine = engineFor(session)
     if (engine && store.piDeletionInProgress(sessionId)) return c.json({ error: "session_busy" }, 409)
     const send = { sessionId, ...body.data }
+    if (session?.profile === "agent_chat" && isChannelAgentSession(sessionId)) {
+      const { agentChatToken, modelAccess: _model, resumeGrant: _grant, ...other } = send.credentials
+      if (!agentChatToken || Object.values(other).some(value => value !== undefined) || send.execution || send.attachments?.length || send.interrupt) {
+        return c.json({ error: "invalid_agent_chat_turn" }, 400)
+      }
+      const existing = await storage.turnMetadata(sessionId, send.messageId)
+      if (existing) return c.json({ state: "already_present", turn: existing }, 202)
+    }
     const result: SendResult = !engine ? runner.send(send, session)
       : send.execution || (send.attachments?.length && (!session?.files || !input.files)) ? { ok: false, error: "invalid_agent_chat_turn" }
         : await store.withPiOperation(sessionId, () => engine.send(send))

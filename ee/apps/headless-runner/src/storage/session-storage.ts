@@ -186,6 +186,14 @@ export class SessionStorage {
     return { turns: [...sealed.map((entry) => entry.turn), ...hotTurns], messages, finalAssistantText, hasEarlier: hotEarlier || sealedEarlier, sealedPrompts }
   }
 
+  async turnMetadata(sessionId: string, messageId: string): Promise<Turn | null> {
+    const hot = this.store.getTurn(sessionId, messageId)
+    if (hot) return hot
+    const sealed = await this.findSealed(manifestOf(this.store.db, sessionId), messageId)
+    const row = sealed?.data.turns[sealed.index]
+    return row ? toTurn(row) : null
+  }
+
   async readTurn(sessionId: string, messageId: string, limit: number): Promise<{ turns: Turn[]; messages: StoredMessage[]; finalAssistantText: string; sealedPrompts?: Map<string, string> }> {
     const { store } = this
     if (store.getTurn(sessionId, messageId)) {

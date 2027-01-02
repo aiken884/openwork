@@ -4,7 +4,7 @@ import { Accessibility, AppWindow, Camera, CircleCheck, CircleDashed, LoaderCirc
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import type { ComputerPermission } from "@openwork/types/desktop-ipc";
-import type { MediaSourceKind } from "@openwork/types/extensions";
+import type { ExtensionChannelAgent, MediaSourceKind } from "@openwork/types/extensions";
 
 const sources: Record<MediaSourceKind, { Icon: LucideIcon; ask: string; allow: string }> = {
   microphone: { Icon: Mic, ask: "use your microphone", allow: "Allow" },
@@ -117,21 +117,30 @@ export function confirmSessionChannel(
   purpose: string,
   participants: readonly ChannelParticipant[],
   signal: AbortSignal,
+  agents?: readonly ExtensionChannelAgent[],
 ): Promise<boolean> {
-  return confirmAction(signal, answer => <ChatConsent name={name} purpose={purpose} participants={participants} answer={answer} />);
+  return confirmAction(signal, answer => <ChatConsent name={name} purpose={purpose} participants={participants} agents={agents} answer={answer} />);
 }
 
 function ChatConsent({ name, purpose, answer, ...request }: {
   name: string; purpose: string; answer: (yes: boolean) => void;
-} & ({ chat: { title: string; prompt?: string; computerLabel?: string } } | { participants: readonly ChannelParticipant[] })) {
+} & ({ chat: { title: string; prompt?: string; computerLabel?: string } } | {
+  participants: readonly ChannelParticipant[]; agents?: readonly ExtensionChannelAgent[];
+})) {
   const messaging = "participants" in request;
+  const agents = messaging ? request.agents : undefined;
+  const mixed = !!agents?.length;
   return <ConsentFrame Icon={messaging ? undefined : AppWindow} close={() => answer(false)}
-    title={messaging
-      ? <>Allow chats from <bdi>{name}</bdi> to exchange messages?</>
-      : <>Start a private Cloud chat from <bdi>{name}</bdi>?</>}
-    detail={messaging
-      ? "These chats can share message text with one another without asking each time. Stopping the exchange won’t undo messages already sent."
-      : purpose}
+    title={mixed
+      ? <>Allow <bdi>{name}</bdi>’s chats to exchange messages with Personal Agents?</>
+      : messaging
+        ? <>Allow chats from <bdi>{name}</bdi> to exchange messages?</>
+        : <>Start a private Cloud chat from <bdi>{name}</bdi>?</>}
+    detail={mixed
+      ? "The listed chats and Personal Agents can share message text without asking each time. Stopping the exchange won’t undo messages already sent."
+      : messaging
+        ? "These chats can share message text with one another without asking each time. Stopping the exchange won’t undo messages already sent."
+        : purpose}
     actions={<>
       <Button type="button" variant="ghost" onClick={() => answer(false)}>Cancel</Button>
       <Button type="button" onClick={event => { if (event.isTrusted) answer(true); }}>{messaging ? "Allow messages" : "Start chat"}</Button>
@@ -139,6 +148,7 @@ function ChatConsent({ name, purpose, answer, ...request }: {
     <div className="max-h-[40vh] overflow-auto break-words border-y border-border py-3 text-sm">
       {messaging ? <>
         <p className="text-muted-foreground">Extension’s reason: <bdi>{purpose}</bdi></p>
+        {mixed && <p className="mt-3 font-medium">Participating Cloud chats</p>}
         <ul role="list" aria-label="Participating chats" className="mt-2 divide-y divide-border">
           {request.participants.map(participant => <li key={participant.name} className="py-2">
             <strong dir="auto" className="font-medium">{participant.name}</strong>
@@ -146,6 +156,16 @@ function ChatConsent({ name, purpose, answer, ...request }: {
             {participant.description && <p dir="auto" className="text-muted-foreground">{participant.description}</p>}
           </li>)}
         </ul>
+        {mixed && <div className="mt-2 border-t border-border pt-3">
+          <p className="font-medium">Verified Personal Agents</p>
+          <ul role="list" aria-label="Verified Personal Agents" className="divide-y divide-border">
+            {agents?.map(agent => <li key={agent.id} className="py-2">
+              <strong dir="auto" className="font-medium">{agent.name}</strong>
+              <p className="text-xs text-muted-foreground">Agent ID: <bdi className="font-mono">{agent.id}</bdi></p>
+            </li>)}
+          </ul>
+          <p className="text-muted-foreground">Personal Agents use their existing permissions in this exchange. Their regular chats stay private; only messages sent to this exchange are shared.</p>
+        </div>}
       </> : <>
         <strong dir="auto">{request.chat.title}</strong>
         {request.chat.prompt

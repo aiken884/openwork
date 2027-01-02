@@ -148,7 +148,7 @@ export async function personalAgentConnectorAccess(input: { scopes?: ReadonlySet
   const [agent, organization, canRequest] = await Promise.all([
     readSubjectToolPolicy({ organizationId, kind: "agent", id: context.agentId }),
     readSubjectToolPolicy({ organizationId, kind: "organization", id: organizationId }),
-    organizationFeatureEnabled(organizationId, "personalAgents", { userId: context.userId ?? undefined }),
+    execution.channel ? false : organizationFeatureEnabled(organizationId, "personalAgents", { userId: context.userId ?? undefined }),
   ])
   const teamAndMember = env.features.deployment === "cloud"
   const teamIds = teamAndMember ? (await listTeamsForMember({ organizationId, memberId })).map(({ id }) => id) : []

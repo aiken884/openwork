@@ -3,6 +3,7 @@ import { registerPersistent } from "@openwork/agent-rules/plugins/persistent"
 import { agentToolPermission, assertAgentToolPermission, createAgentTools } from "./agent-tools.mjs"
 import { createBindingStore } from "./bindings.mjs"
 import { channelAccess } from "./channel-access.mjs"
+import { channelAgent } from "./channel-agent.mjs"
 import { assertCloudConnectorPermission, connectorDescriptors } from "./connectors.mjs"
 import { chatChangePlugin, createLiveReplies } from "./changes.mjs"
 import { createConversationStore } from "./conversations.mjs"
@@ -148,6 +149,7 @@ export class DurableChat {
       const channels = createSessionChannels({
         storage, owner: resolved,
         authorize: grant => channelAccess(this.env, resolved, grant),
+        agent: input => channelAgent(this.env, resolved, input),
         deliver: turn => this.deliverChannelTurn(cell, turn),
         status: async (sessionId, id) => (await runs.get(sessionId, id))?.status ?? null,
       })

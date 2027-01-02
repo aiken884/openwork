@@ -112,7 +112,17 @@ test("installable examples typecheck against the declarations a new project rece
   const { "@openwork/ui/modules": checkout, ...paths } = options.paths ?? {}
   assert.ok(checkout)
   const clients = ["approvals", "meetings", "sales-department", "shared-notes", "swarm-office"].map(name => join(examples, name, "client.tsx"))
-  const program = ts.createProgram([...clients, join(examples, "shared-notes/editor.tsx"), join(viewer, "client.tsx"), shared, sdk],
+  const channels = join(root, "channels.ts")
+  writeFileSync(channels, [
+    'import type { ExtensionChannelAgent, ExtensionSessionChannels, ExtensionSessionParticipant } from "@openwork/ui/modules"',
+    'export async function open(channels: ExtensionSessionChannels, participants: ExtensionSessionParticipant[], selected: string[]) {',
+    '  if (!channels.pickAgents) return channels.open({ key: "example", participants })',
+    '  const agents: ExtensionChannelAgent[] | null = await channels.pickAgents({ selected })',
+    '  if (agents === null) return',
+    '  return channels.open({ key: "example", participants, ...(agents.length ? { agents } : {}) })',
+    '}',
+  ].join("\n"))
+  const program = ts.createProgram([...clients, join(examples, "shared-notes/editor.tsx"), join(viewer, "client.tsx"), shared, sdk, channels],
     { ...options, allowImportingTsExtensions: true, paths })
   const diagnostics = ts.getPreEmitDiagnostics(program)
   assert.equal(diagnostics.length, 0, ts.formatDiagnostics(diagnostics, {
@@ -187,10 +197,11 @@ test("review shows the assignment chat purpose without adding an agent tool", as
   assert.equal(await cli.run("extensions", "review", office, "--json"), 0)
   const report = JSON.parse(cli.out.join(""))
   assert.match(report.sessions, /first message/)
+  assert.match(report.sessions, /selected Personal Agents/)
   assert.equal(report.backend, undefined)
   const text = harness({ interactive: true })
   assert.equal(await text.run("extensions", "review", office), 0, text.err.join("\n"))
-  assert.ok(text.out.join("\n").includes("Start private Cloud chats (choose a computer when enabled); reopen, follow up on, stop, watch and read final answers from chats created through this extension. Exchanging messages between chats requires separate approval for the exact chats involved  " + report.sessions))
+  assert.ok(text.out.join("\n").includes("Start private Cloud chats (choose a computer when enabled); reopen, follow up on, stop, watch and read final answers from chats created through this extension. Exchanging messages requires separate approval for the exact chats and Personal Agents involved.  " + report.sessions))
   const { dir, root } = fixture()
   t.after(() => rmSync(root, { recursive: true, force: true }))
   writeFileSync(join(dir, "openwork.json"), JSON.stringify({ ...metadata, sessions: report.sessions }))

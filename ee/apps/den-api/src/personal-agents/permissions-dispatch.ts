@@ -3,7 +3,7 @@ import { AutomationRunTable, AutomationTable, MemberTable, PersonalAgentChatTurn
 import { isDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
 import { db } from "../db.js"
 import { cachedOrganizationFeatureEnabled, organizationFeatureEnabled } from "../features.js"
-import { personalAgentExecution, type PersonalAgentExecution } from "../mcp/workbot-turn-limits.js"
+import { InvalidAgentChannelScope, personalAgentExecution, type PersonalAgentExecution } from "../mcp/workbot-turn-limits.js"
 import { activePersonalAgentMember, personalAgentAccess } from "./access.js"
 
 export function personalAgentPolicyRefusal(message: string) {
@@ -56,16 +56,27 @@ export async function personalAgentChatDispatchContext(turnId: string, organizat
 }
 
 export async function personalAgentExecutionContext(execution: PersonalAgentExecution, organizationId: string, actingMemberId?: string, userId?: string) {
+  if (execution.channel) {
+    if (execution.kind !== "chat") return null
+    const { activeChannelAgentContext } = await import("./channel-context.js")
+    return activeChannelAgentContext(execution, organizationId, actingMemberId, userId)
+  }
   return execution.kind === "chat"
     ? personalAgentChatDispatchContext(execution.id, organizationId, actingMemberId, userId)
     : personalAgentDispatchContext(execution.id, organizationId, actingMemberId)
 }
 
 export async function personalAgentRunDispatchRefusal(scopes: ReadonlySet<string>, organizationId: string, userId?: string) {
-  const execution = personalAgentExecution(scopes)
+  const inactive = () => personalAgentPolicyRefusal("This run is no longer active or no longer has access to this agent.")
+  let execution: PersonalAgentExecution | undefined
+  try { execution = personalAgentExecution(scopes) }
+  catch (error) {
+    if (error instanceof InvalidAgentChannelScope) return inactive()
+    throw error
+  }
   if (!execution) return null
   const context = await personalAgentExecutionContext(execution, organizationId, undefined, userId)
-  if (!context) return personalAgentPolicyRefusal("This run is no longer active or no longer has access to this agent.")
+  if (!context) return inactive()
   return context.paused ? personalAgentPolicyRefusal("An admin paused this agent.") : null
 }
 

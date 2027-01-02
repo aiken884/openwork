@@ -6,7 +6,7 @@ import { persistentPin } from "../persistent.mjs"
 
 const routes = new Set([
   "GET /computers", "POST /execute",
-  "GET /catalog", "GET /context", "GET /agent/manifest", "POST /agent/call", "POST /gateway-token", "POST /skills", "POST /mcp", "POST /changed", "POST /channel-access",
+  "GET /catalog", "GET /context", "GET /agent/manifest", "POST /agent/call", "POST /gateway-token", "POST /skills", "POST /mcp", "POST /changed", "POST /channel-access", "POST /channel-agent",
   "POST /chat/completions", "POST /responses", "POST /messages", "POST /generate",
 ])
 const prefix = "/v1/internal/cloud-chats"
@@ -132,14 +132,15 @@ export function callbackRelay({ origin, gatewayOrigin: gateway, token, org, memb
     }
     const controller = new AbortController()
     res.once("close", () => controller.abort())
-    // Den can wait 20 s for dispatch and another 240 s for the result.
-    const timeoutMs = req.method === "POST" && path === "/execute" ? 290_000 : 180_000
+    const agentCallback = path === "/channel-agent"
+    // Den can wait 20 s for /execute dispatch and another 240 s for the result.
+    const timeoutMs = agentCallback ? 8_000 : req.method === "POST" && path === "/execute" ? 290_000 : 180_000
     const betaValues = req.method === "POST" && path === "/messages" ? req.headersDistinct["anthropic-beta"] : undefined
     const anthropicBeta = betaValues?.length === 1 && betaValues[0].length <= maxAnthropicBetaLength ? betaValues[0] : undefined
     try {
       const response = await request(`${origin}${prefix}${path}`, {
         method: req.method, redirect: "manual", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]),
-        headers: { authorization: `Bearer ${token}`, "x-openwork-chat-owner": owner, "content-type": "application/json", accept: "application/json, text/event-stream",
+        headers: { authorization: `Bearer ${token}`, "x-openwork-chat-owner": owner, "content-type": "application/json", accept: agentCallback ? "application/json" : "application/json, text/event-stream",
           ...(path === "/computers" && req.headers["x-openwork-chat-machines"] === "1" ? { "x-openwork-chat-machines": "1" } : {}),
           ...(path === "/computers" && req.headers["x-openwork-chat-sandboxes"] === "1" ? { "x-openwork-chat-sandboxes": "1" } : {}),
           ...(req.method === "GET" && path === "/context" && req.headers["x-openwork-chat-agent-tools"] === "1" ? { "x-openwork-chat-agent-tools": "1" } : {}),
@@ -147,7 +148,13 @@ export function callbackRelay({ origin, gatewayOrigin: gateway, token, org, memb
         ...(req.method === "POST" ? { body: Readable.toWeb(req), duplex: "half" } : {}),
       })
       const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim()
-      if ((response.status >= 300 && response.status < 400) || !["application/json", "text/event-stream"].includes(type)) {
+      if (agentCallback && (response.redirected || response.status !== 200 || type?.toLowerCase() !== "application/json")) {
+        void response.body?.cancel().catch(() => {})
+        const status = !response.redirected && [401, 403, 409, 429].includes(response.status) ? response.status : 503
+        res.writeHead(status, { "cache-control": "no-store" }).end()
+        return
+      }
+      if (!agentCallback && ((response.status >= 300 && response.status < 400) || !["application/json", "text/event-stream"].includes(type))) {
         await response.body?.cancel()
         res.writeHead(502).end()
         return

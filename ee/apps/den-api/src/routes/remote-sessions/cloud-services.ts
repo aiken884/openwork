@@ -1,5 +1,5 @@
 import { COMPUTER_TOOL_CALL_MAX_BYTES } from "@openwork/types/den/computers"
-import { extensionSessionChannelGrant } from "@openwork/types/extensions"
+import { extensionChannelAgentCallback, extensionChannelAgentDeliverResult, extensionChannelAgentStatusResult, extensionSessionChannelGrant } from "@openwork/types/extensions"
 import { Hono, type Env, type MiddlewareHandler } from "hono"
 import { bodyLimit } from "hono/body-limit"
 import { attributeAuditRequest, auditServiceAttribution } from "../../audit/request-capture.js"
@@ -9,6 +9,8 @@ import { ChatComputerFailure, cloudChatComputerCallSchema, dispatchChatComputer,
 import { ManagedSandboxFailure } from "../../computers/managed-sandbox.js"
 import { extensionChannelAccess } from "../../modules/extension-channel-access.js"
 import { appLogger } from "../../observability/logger.js"
+import { readChannelAgentStatus } from "../../personal-agents/channel-context.js"
+import { deliverChannelAgent } from "../../personal-agents/channel-delivery.js"
 import { authorizeCloudActor, type CloudActor } from "../../remote-sessions/cloud-actor.js"
 import { cloudAgentToolCallSchema, cloudAgentToolsUnavailable, denCloudAgentTools } from "../../remote-sessions/cloud-agent-tools.js"
 import { cloudChatCatalog } from "../../remote-sessions/cloud-catalog.js"
@@ -38,6 +40,9 @@ const agentBodyLimit = bodyLimit({ maxSize: agentBodyMaxBytes, onError: invalidA
 
 const channelAccessMaxBytes = 1024
 const channelAccessBodyLimit = bodyLimit({ maxSize: channelAccessMaxBytes, onError: () => json({ error: "invalid_request" }, 413) })
+
+const channelAgentBodyMaxBytes = 1024
+const channelAgentFailure = z.object({ status: z.union([z.literal(403), z.literal(409), z.literal(429)]) })
 
 const computerFailureSchema = z.object({
   status: z.union([z.literal(400), z.literal(403), z.literal(404), z.literal(409), z.literal(503)]),
@@ -133,6 +138,55 @@ export function registerCloudServices<T extends Env>(app: Hono<T>) {
         ? json({ allowed: true })
         : json({ error: "forbidden" }, 403)
     } catch {
+      return unavailable()
+    }
+  })
+  internal.post("/channel-agent", describeRoute({ hide: true }), requireCloudActor("POST", "/channel-agent"), async c => {
+    const request = c.req.raw
+    const reader = request.body?.getReader()
+    if (!reader) return json({ error: "invalid_request" }, 400)
+    let payload: unknown
+    try {
+      if (Number(request.headers.get("content-length")) > channelAgentBodyMaxBytes) return json({ error: "invalid_request" }, 413)
+      const bytes = new Uint8Array(channelAgentBodyMaxBytes)
+      let size = 0
+      for (;;) {
+        const chunk = await reader.read()
+        if (chunk.done) break
+        if (size + chunk.value.byteLength > bytes.length) return json({ error: "invalid_request" }, 413)
+        bytes.set(chunk.value, size)
+        size += chunk.value.byteLength
+      }
+      payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size)))
+    } catch {
+      return json({ error: "invalid_request" }, 400)
+    } finally {
+      void reader.cancel().catch(() => {})
+      reader.releaseLock()
+    }
+    const input = extensionChannelAgentCallback.safeParse(payload)
+    if (!input.success) return json({ error: "invalid_request" }, 400)
+    const { op, ...address } = input.data
+    const actor = c.get("cloudActor")
+    if (actor.memberId !== address.memberId) return json({ error: "forbidden" }, 403)
+    try {
+      if (op === "status") {
+        const result = extensionChannelAgentStatusResult.safeParse({ status: await readChannelAgentStatus(actor, address) })
+        return result.success ? json(result.data) : unavailable()
+      }
+      const result = extensionChannelAgentDeliverResult.safeParse(await deliverChannelAgent(actor, address, request.signal))
+      return result.success ? json(result.data) : unavailable()
+    } catch (error) {
+      if (op === "deliver") {
+        const failure = channelAgentFailure.safeParse(error)
+        if (failure.success) {
+          switch (failure.data.status) {
+            case 403: return json({ error: "forbidden" }, 403)
+            case 409: return json({ error: "conflict" }, 409)
+            case 429: return json({ error: "queue_full" }, 429)
+          }
+        }
+      }
       return unavailable()
     }
   })

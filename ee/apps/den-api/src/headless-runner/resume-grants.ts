@@ -5,10 +5,10 @@ import { HeadlessResumeGrantTable, HeadlessResumeRevocationTable, MemberTable, R
 import { createDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
 import { db } from "../db.js"
 import { mintHeadlessRunMcpToken, revokeHeadlessRunMcpToken } from "../mcp/headless-run-token-mint.js"
-import { isWorkbotTurnLimitScope, personalAgentExecution } from "../mcp/workbot-turn-limits.js"
+import { InvalidAgentChannelScope, isChannelAgentTurnLimitScope, isWorkbotTurnLimitScope, personalAgentExecution, type PersonalAgentExecution } from "../mcp/workbot-turn-limits.js"
 import { appLogger } from "../observability/logger.js"
 import { checkRateLimit } from "../utils/rate-limit.js"
-import type { HeadlessModelAccess } from "@openwork-ee/headless-protocol"
+import { CHANNEL_AGENT_SESSION_PREFIX, type HeadlessModelAccess } from "@openwork-ee/headless-protocol"
 import { workbotOwner } from "@openwork-ee/headless-protocol/workbot-routing"
 import { organizationCloudModelSelection } from "../workbot/model.js"
 import { cloudAgentGatewayAccess } from "../workbot/gateway-model.js"
@@ -100,6 +100,10 @@ export async function mintHeadlessResumeGrant(input: {
   if (!memberId || (input.memberId && normalizeDenTypeId("member", input.memberId) !== memberId)) {
     throw new Error("headless_resume_member_inactive")
   }
+  const execution = personalAgentExecution(input.scopes ?? [])
+  if (!await channelGrantMatches({ ...input, ...actor }, memberId, execution)) {
+    throw new InvalidAgentChannelScope()
+  }
   const binding: GrantBinding = {
     memberId,
     ...(input.readOnly && input.turnReadOnly === false ? { turnReadOnly: false } : {}),
@@ -125,7 +129,10 @@ export async function mintHeadlessResumeGrant(input: {
 }
 
 function grantScopes(input: { readOnly?: boolean; scopes?: readonly string[] }): string[] {
-  return (input.scopes ?? []).filter((scope) => !scope.startsWith(BINDING_PREFIX) && (input.readOnly === true || isWorkbotTurnLimitScope(scope)))
+  const scopes = input.scopes ?? []
+  const channel = personalAgentExecution(scopes)?.channel
+  if (channel) return scopes.filter(isChannelAgentTurnLimitScope)
+  return scopes.filter((scope) => !scope.startsWith(BINDING_PREFIX) && (input.readOnly === true || isWorkbotTurnLimitScope(scope)))
 }
 
 function boundId(value: string | undefined): value is string {
@@ -166,6 +173,9 @@ export async function mintHeadlessTurnCredentials(input: {
   memberId?: string
 }): Promise<{ token: string; tokenId: string; expiresAt: Date; resumeGrant?: string; modelAccess?: HeadlessModelAccess; indexCapability?: string }> {
   const authorizedAt = new Date()
+  const execution = personalAgentExecution(input.scopes ?? [])
+  if ((execution?.channel && input.indexKind)
+    || !await channelGrantMatches(input, input.memberId, execution)) throw new InvalidAgentChannelScope()
   const model = input.model ?? await organizationCloudModelSelection(input) ?? ""
   const modelAccess = input.indexKind === "workbot" && input.model && isWorkbotManagedLuna(model)
     ? await workbotManagedLunaAccess(input, model)
@@ -197,9 +207,23 @@ export async function findHeadlessResumeGrant(grant: string): Promise<GrantRow |
   return row ?? null
 }
 
+async function channelGrantMatches(
+  row: { userId: string; organizationId: string; sessionId?: string; messageId?: string },
+  memberId: string | undefined,
+  execution: PersonalAgentExecution | undefined,
+) {
+  const channel = execution?.channel
+  if (!channel) return !row.sessionId?.startsWith(CHANNEL_AGENT_SESSION_PREFIX)
+  if (row.organizationId !== channel.organizationId || row.userId !== channel.userId
+    || memberId !== channel.memberId || row.messageId !== channel.messageId) return false
+  const { channelAgentSessionId, channelAgentTurnId } = await import("../personal-agents/channel-context.js")
+  return row.sessionId === channelAgentSessionId(channel) && execution.id === channelAgentTurnId(channel)
+}
+
 export function headlessResumeGrantCovers(row: Pick<GrantRow, "sessionId" | "messageId">, input: { sessionId: string; messageId: string }) {
   if (input.sessionId !== row.sessionId) return false
-  return input.messageId === row.messageId || input.messageId.startsWith(`${row.messageId}.`)
+  return input.messageId === row.messageId
+    || (!row.sessionId.startsWith(CHANNEL_AGENT_SESSION_PREFIX) && input.messageId.startsWith(`${row.messageId}.`))
 }
 
 export async function activeHeadlessResumeGrantMember(row: Pick<GrantRow, "userId" | "organizationId">): Promise<string | null> {
@@ -231,11 +255,15 @@ async function headlessResumeGrantRevokedNow(row: GrantRow) {
   return headlessResumeGrantAuthorizedBeforeRevocation(row)
 }
 
-async function agentChatTurnStillRunning(row: GrantRow, memberId: string) {
-  const execution = personalAgentExecution(new Set(row.scopes ?? []))
+async function canRenewAgentChat(row: GrantRow, memberId: string, execution: PersonalAgentExecution | undefined) {
   if (execution?.kind !== "chat") return true
-  const { personalAgentChatDispatchContext } = await import("../personal-agents/permissions-dispatch.js")
-  return (await personalAgentChatDispatchContext(execution.id, row.organizationId, memberId, row.userId)) !== null
+  if (execution.channel) {
+    const { renewableChannelAgent } = await import("../personal-agents/channel-context.js")
+    return renewableChannelAgent(execution, row.organizationId, memberId, row.userId)
+  }
+  const { personalAgentExecutionContext } = await import("../personal-agents/permissions-dispatch.js")
+  const context = await personalAgentExecutionContext(execution, row.organizationId, memberId, row.userId)
+  return context !== null
 }
 
 export type HeadlessResumeExchange =
@@ -261,7 +289,15 @@ export async function exchangeHeadlessResumeGrant(
   if (!headlessResumeGrantCovers(row, input)) return { ok: false, status: 403, error: "grant_mismatch" }
   const binding = readGrantBinding(row.scopes)
   if (!input.memberId || (binding && binding.memberId !== input.memberId)) return { ok: false, status: 403, error: "membership_inactive" }
-  if (!(await agentChatTurnStillRunning(row, input.memberId))) return { ok: false, status: 403, error: "grant_revoked" }
+  let execution: PersonalAgentExecution | undefined
+  try { execution = personalAgentExecution(row.scopes ?? []) }
+  catch (error) {
+    if (error instanceof InvalidAgentChannelScope) return { ok: false, status: 403, error: "grant_invalid" }
+    throw error
+  }
+  if (!await channelGrantMatches(row, input.memberId, execution)) return { ok: false, status: 403, error: "grant_mismatch" }
+  if (execution?.channel && !binding?.selection) return { ok: false, status: 403, error: "grant_invalid" }
+  if (!(await canRenewAgentChat(row, input.memberId, execution))) return { ok: false, status: 403, error: "grant_revoked" }
   const retryAfterSeconds = await checkRateLimit(
     headlessResumeGrantRateLimitKey(row.id),
     HEADLESS_RESUME_GRANT_EXCHANGES_PER_WINDOW,
@@ -306,15 +342,17 @@ export async function exchangeHeadlessResumeGrant(
     await revokeHeadlessRunMcpToken(minted.tokenId)
     return { ok: false, status: 403, error: "membership_inactive" }
   }
-  if (!row.readOnly) {
-    await (await import("../mcp-events/context.js")).rebindEventTurn({
-      tokenId: minted.tokenId, resumeGrantId: row.id, organizationId: row.organizationId, userId: row.userId,
-      memberId: input.memberId, sessionId: row.sessionId, expiresAt: row.expiresAt,
-    })
+  if (!execution?.channel) {
+    if (!row.readOnly) {
+      await (await import("../mcp-events/context.js")).rebindEventTurn({
+        tokenId: minted.tokenId, resumeGrantId: row.id, organizationId: row.organizationId, userId: row.userId,
+        memberId: input.memberId, sessionId: row.sessionId, expiresAt: row.expiresAt,
+      })
+    }
+    await (await import("../slack-assistant/desktop-handoff.js"))
+      .recordSlackRunToken({ tokenId: minted.tokenId, expiresAt: minted.expiresAt, userId: row.userId, messageId: row.messageId })
+      .catch(() => false)
   }
-  await (await import("../slack-assistant/desktop-handoff.js"))
-    .recordSlackRunToken({ tokenId: minted.tokenId, expiresAt: minted.expiresAt, userId: row.userId, messageId: row.messageId })
-    .catch(() => false)
   await db
     .update(HeadlessResumeGrantTable)
     .set({ lastUsedAt: now, useCount: sql`${HeadlessResumeGrantTable.useCount} + 1` })

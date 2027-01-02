@@ -303,19 +303,65 @@ function distinctParticipants(items: readonly z.infer<typeof extensionSessionPar
   return distinct(items.map(item => item.id)) && distinct(items.map(item => item.ref))
     && distinct(items.map(item => item.name.toLowerCase()))
 }
-export const extensionSessionChannelOpen = z.strictObject({
+const channelAgentId = z.string().regex(/^pga_[0-7][0-9a-hjkmnp-tv-z]{25}$/)
+export const extensionChannelAgent = z.strictObject({ id: channelAgentId, name: cleanChannelLine(120) })
+const channelAgents = z.array(extensionChannelAgent).min(1).max(15)
+const channelParticipants = z.array(extensionSessionParticipant).min(1).max(16).refine(distinctParticipants)
+function validChannelRoster({ participants, agents = [] }: {
+  participants: readonly { id: string }[]
+  agents?: readonly { id: string }[]
+}) {
+  const ids = [...participants, ...agents].map(item => item.id)
+  return ids.length >= 2 && ids.length <= 16 && distinct(ids)
+}
+const channelOpenFields = z.strictObject({
   key: cleanChannelLine(128),
-  participants: z.array(extensionSessionParticipant).min(2).max(16).refine(distinctParticipants),
+  participants: channelParticipants,
+  agents: channelAgents.optional(),
 })
+export const extensionSessionChannelOpen = channelOpenFields.refine(validChannelRoster)
+
+const channelMessageState = z.enum(["queued", "delivered", "replied", "failed", "stopped"])
+const channelMessageText = sessionPrompt.max(8_000)
 export const extensionSessionMessage = z.strictObject({
   id: channelMessageId,
   sequence: z.int().positive(),
   from: channelParticipantId,
   to: channelParticipantId,
-  text: sessionPrompt.max(8_000),
+  text: channelMessageText,
   at: z.int().nonnegative(),
   inReplyTo: channelMessageId.optional(),
-  state: z.enum(["queued", "delivered", "replied", "failed", "stopped"]),
+  state: channelMessageState,
+})
+
+export const extensionChannelAgentAddress = z.strictObject({
+  id: digest, agentId: channelAgentId, memberId: identifier, messageId: channelMessageId,
+})
+const channelAgentReply = z.strictObject({
+  text: channelMessageText,
+  requestId: sessionRequestId.refine(value => value.trim().length > 0),
+})
+export const extensionChannelAgentInput = z.union([
+  channelAgentReply.extend({ to: channelParticipantId }),
+  channelAgentReply,
+])
+export const extensionChannelAgentScope = z.strictObject({
+  self: extensionChannelAgent,
+  peers: z.array(z.strictObject({
+    id: channelParticipantId, name: cleanChannelLine(120), description: cleanChannelLine(240).optional(),
+  })).min(1).max(15).refine(items => distinct(items.map(item => item.id))),
+  askable: z.array(channelParticipantId).max(15).refine(distinct),
+  incoming: extensionSessionMessage.pick({ id: true, from: true, text: true, at: true, inReplyTo: true }),
+  replyTo: channelMessageId.optional(),
+  replyRecipient: channelParticipantId.optional(),
+  replayReply: z.literal(true).optional(),
+  replayTo: z.array(channelParticipantId).min(1).max(15).refine(distinct).optional(),
+})
+export const extensionChannelAgentReceipt = z.strictObject({ id: channelMessageId, state: channelMessageState })
+export const extensionChannelAgentCallback = extensionChannelAgentAddress.extend({ op: z.enum(["deliver", "status"]) })
+export const extensionChannelAgentDeliverResult = z.strictObject({ alreadyPresent: z.boolean() })
+export const extensionChannelAgentStatusResult = z.strictObject({
+  status: z.enum(["queued", "running", "completed", "failed", "cancelled"]).nullable(),
 })
 export const extensionSessionChannelGrant = z.strictObject({
   memberId: identifier,
@@ -325,9 +371,12 @@ const channelWire = { id: digest, grant: extensionSessionChannelGrant }
 export const extensionSessionChannelWire = z.discriminatedUnion("op", [
   z.strictObject({
     op: z.literal("channelOpen"), ...channelWire, confirm: channelConfirm,
-    participants: z.array(extensionSessionParticipant.extend({ sessionId: nativeSessionId })).min(2).max(16)
+    participants: z.array(extensionSessionParticipant.extend({ sessionId: nativeSessionId })).min(1).max(16)
       .refine(distinctParticipants).refine(items => distinct(items.map(item => item.sessionId))),
-  }),
+    agents: channelAgents.refine(items => items.every((item, index) => (items[index - 1]?.id ?? "") < item.id)).optional(),
+  }).refine(validChannelRoster),
+  extensionChannelAgentAddress.extend({ op: z.literal("agentScope") }),
+  extensionChannelAgentAddress.extend({ op: z.literal("agentSend"), input: extensionChannelAgentInput }),
   z.strictObject({ op: z.literal("channelRead"), ...channelWire, after: channelAfter }),
   z.strictObject({ op: z.literal("channelStop"), ...channelWire }),
   z.strictObject({
@@ -392,9 +441,9 @@ export const extensionSessionRequest = z.discriminatedUnion("op", [
     waitMs: z.number().int().min(0).max(20_000).optional(),
   }),
   z.strictObject({ op: z.literal("computers"), memberId: identifier }),
-  z.strictObject({ op: z.literal("agents"), memberId: identifier }),
+  z.strictObject({ op: z.literal("agents"), memberId: identifier, mentionableOnly: z.literal(true).optional() }),
   extensionSessionAsk.extend({ op: z.literal("ask"), memberId: identifier, agentId: z.string().trim().min(1).max(160) }),
-  extensionSessionChannelOpen.extend({ op: z.literal("channelOpen"), memberId: identifier, confirm: channelConfirm }),
+  channelOpenFields.extend({ op: z.literal("channelOpen"), memberId: identifier, confirm: channelConfirm }).refine(validChannelRoster),
   z.strictObject({ op: z.literal("channelRead"), memberId: identifier, id: digest, after: channelAfter }),
   z.strictObject({ op: z.literal("channelStop"), memberId: identifier, id: digest }),
 ])
@@ -480,11 +529,20 @@ export type ExtensionSessionComputer = z.infer<typeof extensionSessionComputer>
 export type ExtensionSessionAgent = z.infer<typeof extensionSessionAgent>
 export type ExtensionSessionAsk = z.infer<typeof extensionSessionAsk>
 export type ExtensionSessionParticipant = z.infer<typeof extensionSessionParticipant>
+export type ExtensionChannelAgent = z.infer<typeof extensionChannelAgent>
+export type ExtensionChannelAgentAddress = z.infer<typeof extensionChannelAgentAddress>
+export type ExtensionChannelAgentInput = z.infer<typeof extensionChannelAgentInput>
+export type ExtensionChannelAgentScope = z.infer<typeof extensionChannelAgentScope>
+export type ExtensionChannelAgentReceipt = z.infer<typeof extensionChannelAgentReceipt>
+export type ExtensionChannelAgentCallback = z.infer<typeof extensionChannelAgentCallback>
+export type ExtensionChannelAgentDeliverResult = z.infer<typeof extensionChannelAgentDeliverResult>
+export type ExtensionChannelAgentStatusResult = z.infer<typeof extensionChannelAgentStatusResult>
 export type ExtensionSessionMessage = z.infer<typeof extensionSessionMessage>
 export type ExtensionSessionChannelGrant = z.infer<typeof extensionSessionChannelGrant>
 export type ExtensionSessionChannelWire = z.input<typeof extensionSessionChannelWire>
 export type ExtensionSessionChannels = {
   open(input: z.infer<typeof extensionSessionChannelOpen>): Promise<{ id: string; stopped: boolean }>
+  pickAgents?(input?: { selected?: string[] }): Promise<ExtensionChannelAgent[] | null>
   read(id: string, options?: { after?: number; signal?: AbortSignal }): Promise<{
     id: string; stopped: boolean; messages: ExtensionSessionMessage[]; more: boolean
   }>

@@ -58,6 +58,9 @@ export type HeadlessModelAccess = z.infer<typeof headlessModelAccessSchema>
 
 export const agentChatProfileSchema = z.literal("agent_chat")
 export type AgentChatProfile = z.infer<typeof agentChatProfileSchema>
+export const CHANNEL_AGENT_SESSION_PREFIX = "hs_ac_"
+export const isChannelAgentSession = (id: string) => id.startsWith(CHANNEL_AGENT_SESSION_PREFIX) &&
+  /^[a-f0-9]{64}$/.test(id.slice(CHANNEL_AGENT_SESSION_PREFIX.length))
 
 export type HeadlessRunnerActor = { userId: string; organizationId: string }
 
@@ -429,8 +432,14 @@ export function createHeadlessRunnerClient(deps: HeadlessRunnerDeps) {
         if (input.engine && status === 400 && ENGINE_REFUSALS.has(errorCode(payload, ""))) {
           ({ status, payload } = await request(deps, "PUT", path, body))
         }
-        const saved = z.object({ id: z.literal(id), profile: agentChatProfileSchema, engine: z.literal("pi-durable").optional() }).safeParse(payload)
+        const saved = z.object({
+          id: z.literal(id), profile: agentChatProfileSchema, engine: z.literal("pi-durable").optional(),
+          channelMessaging: z.literal(true).optional(),
+        }).safeParse(payload)
         if ((status !== 200 && status !== 201) || !saved.success) return { ok: false, status, error: errorCode(payload, "headless_agent_chat_unavailable") }
+        if (isChannelAgentSession(id) && !saved.data.channelMessaging) {
+          return { ok: false, status: 503, error: "headless_channel_messaging_unavailable" }
+        }
         const { engine } = saved.data
         return { ok: true, value: { id: saved.data.id, created: status === 201, ...(engine ? { engine } : {}) } }
       }
@@ -632,6 +641,15 @@ export function createHeadlessRunnerClient(deps: HeadlessRunnerDeps) {
       if (status !== 202) return { ok: false, status, error: errorCode(payload, `headless_send_${status}`) }
       const accepted = z.object({ state: z.string() }).safeParse(payload)
       return { ok: true, value: { state: accepted.success ? accepted.data.state : "accepted" } }
+    },
+
+    async readAgentChatTurnStatus(sessionId: string, messageId: string, expectedOwner: string): Promise<RunnerResult<string>> {
+      const query = new URLSearchParams({ expectedOwner })
+      const path = `${sessionPath(sessionId)}/turns/${encodeURIComponent(messageId)}/status?${query}`
+      const { status, payload } = await request(deps, "GET", path)
+      const metadata = z.strictObject({ profile: agentChatProfileSchema, messageId: z.literal(messageId), status: z.string() }).safeParse(payload)
+      if (status !== 200 || !metadata.success) return { ok: false, status, error: errorCode(payload, "headless_turn_status_unavailable") }
+      return { ok: true, value: metadata.data.status }
     },
 
     async readSession(

@@ -1,9 +1,11 @@
 import { extensionSessionResult, type ExtensionSessionChannelWire, type ExtensionSessionRequest, type ExtensionSessionResult } from "@openwork/types/extensions"
 import { z } from "zod"
 import { chatCellChannelRequest } from "../remote-sessions/chat-cell.js"
+import { resolveExtensionChannelAgents } from "./extension-agents.js"
 import { InstallationError } from "./extension-registry.js"
 
 type ChannelRequest = Extract<ExtensionSessionRequest, { op: "channelOpen" | "channelRead" | "channelStop" }>
+type ChannelWire = Extract<ExtensionSessionChannelWire, { op: ChannelRequest["op"] }>
 type Scope = { organizationId: string; userId: string; signal: AbortSignal }
 
 const sendReceipt = z.union([
@@ -28,21 +30,19 @@ export async function extensionChannel(input: ChannelRequest, {
   scope, grant, derive, resolveThread, readSession, check,
 }: {
   scope: Scope
-  grant: ExtensionSessionChannelWire["grant"]
+  grant: ChannelWire["grant"]
   derive: (kind: string, value: string) => Promise<string>
   resolveThread: (ref: string) => Promise<{ sessionId: string }>
   readSession: (sessionId: string) => Promise<{ title: string } | null>
   check: () => Promise<void>
 }): Promise<ExtensionSessionResult> {
-  let wire: Exclude<ExtensionSessionChannelWire, { op: "send" }>
+  let wire: ChannelWire
   let titles: string[] = []
   if (input.op === "channelOpen") {
     const participants = input.participants.map(({ id, ref, name, description }) => ({
       id, ref, name, ...(description !== undefined ? { description } : {}),
     }))
     const byId = (left: { id: string }, right: { id: string }) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0
-    const canonical = [...participants].sort(byId)
-    const id = await derive("session-channel", JSON.stringify([grant.pin.revision, grant.pin.digest, input.key, canonical]))
     const resolved = await Promise.all(participants.map(async participant => {
       const { sessionId } = await resolveThread(participant.ref)
       const session = await readSession(sessionId)
@@ -51,8 +51,14 @@ export async function extensionChannel(input: ChannelRequest, {
       return { participant: { ...participant, sessionId }, title: title.data }
     }))
     titles = resolved.map(entry => entry.title)
-    wire = { op: "channelOpen", id, grant, participants: resolved.map(entry => entry.participant).sort(byId), confirm: input.confirm }
+    const chats = resolved.map(entry => entry.participant).sort(byId)
     await check()
+    const agents = input.agents === undefined ? undefined : (await resolveExtensionChannelAgents({
+      organizationId: scope.organizationId, userId: scope.userId, memberId: grant.memberId,
+    }, input.agents, scope.signal)).sort(byId)
+    const roster = agents ? [chats, agents] : [[...participants].sort(byId)]
+    const id = await derive("session-channel", JSON.stringify([grant.pin.revision, grant.pin.digest, input.key, ...roster]))
+    wire = { op: "channelOpen", id, grant, participants: chats, ...(agents ? { agents } : {}), confirm: input.confirm }
   } else if (input.op === "channelRead") {
     wire = { op: "channelRead", id: input.id, grant, after: input.after }
   } else {

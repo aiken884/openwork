@@ -2,7 +2,7 @@ import { defineExtension, defineTool, hook, ToolResultEntry, ToolTask, type Entr
 import { z } from "zod"
 import { desktopToolsFor, desktopViewRefused } from "../desktop-views.js"
 import { FILE_TOOLS, FILE_TOOL_NAMES, runFileTool } from "../files.js"
-import { isAgentChatTool, MAX_TOOL_OUTPUT_CHARS } from "../mcp.js"
+import { agentComputerAuthorized, isAgentChatTool, MAX_TOOL_OUTPUT_CHARS } from "../mcp.js"
 import { runSavedFileTool, SAVED_FILE_TOOLS, SAVED_FILE_TOOL_NAMES } from "../saved-files.js"
 import { toolAppSchema, type ToolMessage, type ToolResult } from "../types.js"
 import type { PiTools, PiToolsInput } from "./contract.js"
@@ -82,6 +82,9 @@ export function agentChatTools(input: PiToolsInput): PiTools {
       } catch (error: unknown) {
         return fail(`File tool failed: ${error instanceof Error ? error.message : "unknown error"}`)
       }
+    }
+    if (computer && (name === "desktop" || computer.toolNames.has(name)) && !await agentComputerAuthorized(sessionId, input.mcp(), signal)) {
+      return fail("Computer access is no longer available for this request.")
     }
     if (name === "desktop" && desktopRun) {
       signal.throwIfAborted()

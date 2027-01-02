@@ -128,11 +128,11 @@ export async function extensionSession(
 
   if (input.op === "agents") {
     await requireWebAccess()
-    if (!await organizationFeatureEnabled(organizationId, "personalAgents")) {
+    if (!await organizationFeatureEnabled(organizationId, "personalAgents", input.mentionableOnly ? { userId } : undefined)) {
       await check()
       return { op: "agents", agents: [] }
     }
-    const agents = await listExtensionAgents({ organizationId, memberId, userId }, signal)
+    const agents = await listExtensionAgents({ organizationId, memberId, userId }, signal, input.mentionableOnly)
     await check()
     return { op: "agents", agents }
   }

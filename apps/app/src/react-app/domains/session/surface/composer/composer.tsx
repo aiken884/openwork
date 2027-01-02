@@ -88,6 +88,7 @@ import { useSessionReferencesMaybe, type SessionReferenceCandidate } from "@/com
 import { formatRelativeTime } from "@/app/utils";
 import { filterSessionReferenceCandidates } from "./session-reference-search";
 import { AgentFace } from "@/react-app/design-system/agent-face";
+import { personalAgentIdentity } from "@/react-app/kernel/personal-agent-candidates";
 import { resolveExtensionIconSrc } from "@/react-app/design-system/extension-icon-src";
 import { ComputerKindIcon } from "./computer-picker";
 import { computerPickerRows } from "./computer-picker-model";
@@ -1805,18 +1806,7 @@ export const ReactSessionComposer = memo(function ReactSessionComposer(props: Co
   const mentionDetails = (item: MentionSuggestion, display: MentionDisplay) => {
     if (item.kind === "task") return taskDetails(item.candidate, display.task);
     if (item.kind === "personal-agent") {
-      const { agent } = item;
-      return (
-        <>
-          {display.personalAgent.showAvatar && <AgentFace name={agent.name} size="sm" className="mt-0.5 size-4" />}
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-xs font-semibold">{agent.name}</span>
-            <span className="block truncate text-xs text-gray-10">
-              {agent.paused ? t("agents.panel_admin_paused") : display.personalAgent.label}
-            </span>
-          </span>
-        </>
-      );
+      return personalAgentIdentity(item.agent, display.personalAgent);
     }
     if (item.kind === "computer-target") {
       const { row } = item;

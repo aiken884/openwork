@@ -13,7 +13,9 @@ import { createMcpApp, isActiveMcpApp, listAccessibleMcpApps, loadMcpAppServerDe
 import { tokenRoute } from "../middleware/index.js"
 import { getOrganizationContextForUser } from "../orgs.js"
 import { ensurePersonalAgentMember, listSponsoredAgentSkills, SKILLS_CONNECTION_ID, SKILLS_CONNECTION_NAME } from "../personal-agents/agent-member.js"
-import { personalAgentChatDispatchContext, personalAgentRunDispatchRefusal } from "../personal-agents/permissions-dispatch.js"
+import { activeChannelAgentContext, channelAgentDefinition } from "../personal-agents/channel-context.js"
+import { COMPUTER_CONNECTION_ID, personalAgentComputerEnabledForAgent } from "../personal-agents/connector-access.js"
+import { personalAgentExecutionContext, personalAgentRunDispatchRefusal } from "../personal-agents/permissions-dispatch.js"
 import { PluginArchAuthorizationError, type PluginArchActorContext } from "../routes/org/plugin-system/access.js"
 import { PluginArchRouteFailure } from "../routes/org/plugin-system/store.js"
 import { readSkillFileBytes } from "../skill-file-blobs.js"
@@ -22,6 +24,7 @@ import { agentApprovalContext, approvedAgentConnectorTools } from "../tool-permi
 import { primaryReadsMiddleware } from "../read-routing.js"
 import { resolvePublicOrigin } from "../capability-sources/generic-oauth.js"
 import { executeCapabilityWithBudget, readRemoteSkillSource, type ExecuteCapabilityToolResult } from "./agent.js"
+import { registerAgentChannelTools } from "./agent-channel-tools.js"
 import { registerAgentConnectorRequestTool, searchOffAgentTools, searchWords, wordScore } from "./agent-connector-request.js"
 import { registerAgentMemoryTools } from "./agent-memory-tools.js"
 import { appAuthoringStarter } from "./app-authoring-starter.js"
@@ -32,14 +35,14 @@ import { resolveMcpAppTools } from "./app-tools.js"
 import { harnessFeedbackAvailable, registerHarnessFeedbackTool } from "./harness-feedback.js"
 import { getMcpResourceContext, mcpPrincipalCredentialId, verifyMcpRequest } from "./auth.js"
 import { createCapabilityRegistryContext, executeCapability, searchCapabilityRegistry, type CapabilitySourceKind } from "./capability-registry.js"
-import { mcpMemberForToken, resolveMcpMemberIdentity, type McpMemberIdentity } from "./external-capabilities.js"
+import { mcpMemberForToken, parseExternalCapabilityName, resolveMcpMemberIdentity, type McpMemberIdentity } from "./external-capabilities.js"
 import type { InternalApp } from "./catalog.js"
 import { getCatalog } from "./index.js"
 import { parseMarketplaceCapabilityName, type RemoteSkillDescriptor } from "./marketplace-capabilities.js"
 import { findRemoteSkill, standardSkillMarkdown, supportingFilesNote } from "./skill-tools.js"
 import { preflightMcpJsonRpcRequest } from "./json-rpc-preflight.js"
 import { rejectStandaloneSseResponse } from "./standalone-sse.js"
-import { personalAgentChatTurnId } from "./workbot-turn-limits.js"
+import { connectionsWithheld, InvalidAgentChannelScope, personalAgentExecution } from "./workbot-turn-limits.js"
 import { listTeamsForMember } from "../member-teams.js"
 
 const AGENT_CHAT_SOURCES: readonly CapabilitySourceKind[] = ["catalog", "native", "externalMcp", "harnessFeedback"]
@@ -53,40 +56,54 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
   app.all("/mcp/agent-chat", tokenRoute, primaryReadsMiddleware, async (c) => {
     const requestId = c.get("requestId")
     const raw = c.req.raw
-    const principal = await verifyMcpRequest(raw.headers, { ...getMcpResourceContext(raw, "agent", requestId), agentChatOnly: true })
+    const principal = await verifyMcpRequest(raw.headers, { ...getMcpResourceContext(raw, "agent", requestId), agentChatOnly: true }).catch(error => {
+      if (error instanceof InvalidAgentChannelScope) return c.json({ error: "forbidden" }, 403)
+      throw error
+    })
     if (principal instanceof Response) return principal
     if (raw.method === "GET") return rejectStandaloneSseResponse()
     const preflight = await preflightMcpJsonRpcRequest(raw, requestId)
     if (preflight) return preflight
-    const turnId = personalAgentChatTurnId(principal.scopes)
-    if (!turnId) return c.json({ error: "forbidden" }, 403)
+    const execution = personalAgentExecution(principal.scopes)
+    if (execution?.kind !== "chat" || !execution.id) return c.json({ error: "forbidden" }, 403)
     const organizationId = normalizeDenTypeId("organization", principal.organizationId)
     const identity = await resolveMcpMemberIdentity(principal)
-    const context = identity && await personalAgentChatDispatchContext(turnId, organizationId, identity.orgMembershipId, principal.userId)
-    if (!identity || !context || context.paused) return c.json({ error: "personal_agent_chat_inactive" }, 403)
+    if (!identity) return c.json({ error: "personal_agent_chat_inactive" }, 403)
+    const actor = { organizationId, userId: principal.userId, memberId: identity.orgMembershipId }
+    const resolveChannel = () => activeChannelAgentContext(execution, actor.organizationId, actor.memberId, actor.userId)
+    const channel = execution.channel ? await resolveChannel() : null
+    const context = execution.channel ? channel : await personalAgentExecutionContext(execution, actor.organizationId, actor.memberId, actor.userId)
+    if (!context || context.paused) return c.json({ error: "personal_agent_chat_inactive" }, 403)
     const member = mcpMemberForToken(identity, principal.scopes)
     const scopes = principal.scopes
+    let channelComputer = false
+    if (channel && z.object({ method: z.literal("tools/list") }).safeParse(await raw.clone().json().catch(() => null)).success) {
+      const current = await channelAgentDefinition(organizationId, channel.agentId)
+      if (!current || current.overBudget || current.name !== channel.agentName) return c.json({ error: "personal_agent_chat_inactive" }, 403)
+      channelComputer = !connectionsWithheld(scopes)?.has(COMPUTER_CONNECTION_ID)
+        && await personalAgentComputerEnabledForAgent({ ...channel, organizationId })
+    }
     const redirectUriBase = resolvePublicOrigin(raw, env.apiPublicUrl)
     const internalApp: InternalApp = app
     const [catalog, { features: organizationFeatures }, harnessFeedback] = await Promise.all([
       getCatalog<unknown>(internalApp, c.env),
       cachedOrganizationFeatureContext(organizationId, principal.userId),
-      harnessFeedbackAvailable(principal),
+      channel ? false : harnessFeedbackAvailable(principal),
     ])
-    const cloudCodingOn = Boolean(organizationFeatures.cloudCoding && organizationFeatures.personalAgents)
+    const cloudCodingOn = Boolean(!channel && organizationFeatures.cloudCoding && organizationFeatures.personalAgents)
     const cloudCodingCaller = cloudCodingOn ? await resolveCloudCodingCaller(principal, raw.headers) : null
-    const sourceKinds: CapabilitySourceKind[] = [
+    const sourceKinds: CapabilitySourceKind[] = channel ? ["native", "externalMcp"] : [
       ...AGENT_CHAT_SOURCES,
       ...(organizationFeatures.conversationMentions ? ["remoteSession" as const] : []),
       ...(cloudCodingOn ? ["cloudCoding" as const] : []),
       ...(organizationFeatures.personalAgents ? ["slackSendAsBot" as const] : []),
     ]
     const auditPrincipal = mcpAuditPrincipal({ organizationId, userId: principal.userId, memberId: member.orgMembershipId, credentialId: mcpPrincipalCredentialId(principal) })
-    const artifactsEnabled = Boolean(organizationFeatures.personalAgents && env.appMcpServersEnabled)
+    const artifactsEnabled = Boolean(!channel && organizationFeatures.personalAgents && env.appMcpServersEnabled)
     const capabilityContext = createCapabilityRegistryContext({
       app: internalApp,
       env: c.env,
-      catalog,
+      catalog: channel ? catalog.filter(op => /^(GET|HEAD)$/i.test(op.method)) : catalog,
       principal,
       organizationId,
       member,
@@ -114,11 +131,11 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
       return organizationContext ? { organizationContext, memberTeams, session: null } : null
     })()
     const loadSkills = async () => {
-      const approvedOnce = await approvedAgentConnectorTools({
+      const approvedOnce = channel ? new Set<string>() : await approvedAgentConnectorTools({
         organizationId,
         memberId: identity.orgMembershipId,
         connectionId: SKILLS_CONNECTION_ID,
-        context: agentApprovalContext(context, { kind: "chat", id: turnId }),
+        context: agentApprovalContext(context, execution),
       })
       return listSponsoredAgentSkills({
         organizationId,
@@ -134,23 +151,28 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
       return { orgMembershipId: agentIdentity.sponsorMemberId, teamIds: teams.map((team) => team.id) }
     }
     server.registerTool("search_capabilities", {
-      description: "Search every tool this agent could use: OpenWork's own tools (its routines, memory and requests, the person's OpenWork data), skills shared with this agent, and the person's connected apps. matches are tools you can call now, with the exact name, and pathParams, queryParams and bodySchema, or argumentsSchema and schemaDigest for a connected app. skills are the skills granted to this agent that you can read now. offTools are tools or skills that fit the query but are off for this agent: ask for that one with request_agent_connector_access, passing its connector and tool. offConnectors names every connector that is off.",
+      ...(channelComputer ? { _meta: { "openwork/channelComputer": true } } : {}),
+      description: channel
+        ? "Find read-only tools and skills already available to this agent. Use the exact names returned with execute_capability."
+        : "Search every tool this agent could use: OpenWork's own tools (its routines, memory and requests, the person's OpenWork data), skills shared with this agent, and the person's connected apps. matches are tools you can call now, with the exact name, and pathParams, queryParams and bodySchema, or argumentsSchema and schemaDigest for a connected app. skills are the skills granted to this agent that you can read now. offTools are tools or skills that fit the query but are off for this agent: ask for that one with request_agent_connector_access, passing its connector and tool. offConnectors names every connector that is off.",
       inputSchema: z.object({ query: z.string().trim().min(1).max(500), limit: z.number().int().min(1).max(20).optional() }).strict(),
     }, async ({ query, limit }) => {
       const words = searchWords(query)
       const [found, agentSkills, apps] = await Promise.all([
-        searchCapabilityRegistry(capabilityContext, { query, limit: limit ?? 5 }),
+        searchCapabilityRegistry(capabilityContext, { query, limit: channel ? 20 : limit ?? 5 }),
         loadSkills(),
         artifactsEnabled ? loadMcpApps() : Promise.resolve([]),
       ])
       const appMatches = artifactsEnabled ? searchMcpApps(apps, query, redirectUriBase) : []
-      const matches = [...found.matches, ...appMatches].sort((left, right) => right.score - left.score).slice(0, limit ?? 5)
+      const matches = [...found.matches, ...appMatches]
+        .filter(match => !channel || match.readOnly === true || /^(GET|HEAD)$/i.test(match.method))
+        .sort((left, right) => right.score - left.score).slice(0, limit ?? 5)
       const aboutSkills = words.includes("skill")
       const wanted = words.filter((word) => word !== "skill")
       const scored = agentSkills.granted.map((skill) => ({ skill, score: wordScore(wanted, skill.name, skill.title, skill.description) }))
       const named = scored.filter(({ score }) => score > 0).sort((a, b) => b.score - a.score)
       const fitting = named.length > 0 || !aboutSkills ? named : scored
-      const off = await searchOffAgentTools(capabilityContext, {
+      const off = channel ? { offTools: [], offConnectors: [] } : await searchOffAgentTools(capabilityContext, {
         query,
         limit: 8,
         alsoMatch: (connectionId, toolName) => connectionId === SKILLS_CONNECTION_ID && (
@@ -170,7 +192,7 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
       })
     })
     const readSkill = async (skill: RemoteSkillDescriptor, file: unknown): Promise<ExecuteCapabilityToolResult> => {
-      const refusal = await personalAgentRunDispatchRefusal(scopes, organizationId)
+      const refusal = await personalAgentRunDispatchRefusal(scopes, organizationId, principal.userId)
       if (refusal) return textResult(refusal, true)
       const readerMember = await sponsorReader()
       const source = await readRemoteSkillSource({ skill, organizationId, member: readerMember, recordUse: typeof file !== "string" })
@@ -194,6 +216,7 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
         path: z.record(z.string(), z.unknown()).optional(), query: z.record(z.string(), z.unknown()).optional(),
         arguments: z.record(z.string(), z.unknown()).optional(), body: z.record(z.string(), z.unknown()).optional() }).strict(),
     }, async ({ name, schemaDigest, path, query, arguments: args, body }) => {
+      if (channel && parseExternalCapabilityName(name)?.toolName === "*") return textResult({ error: "unknown_capability" }, true)
       if (artifactsEnabled) {
         const plugin = parseMarketplaceCapabilityName(name)
         const definition = plugin && await isActiveMcpApp({ organizationId, appId: plugin.configObjectId })
@@ -222,7 +245,7 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
       const isSkill = name.startsWith("skill:") || name.startsWith("plugin:")
       const agentSkills = isSkill ? await loadSkills() : null
       const grantedSkill = agentSkills ? findRemoteSkill(agentSkills.granted, name) : undefined
-      const offSkill = !grantedSkill && agentSkills ? findRemoteSkill(agentSkills.offForCaller, name) : undefined
+      const offSkill = !channel && !grantedSkill && agentSkills ? findRemoteSkill(agentSkills.offForCaller, name) : undefined
       const result = await executeCapabilityWithBudget({
         capability: name,
         invoke: async (): Promise<ExecuteCapabilityToolResult> => {
@@ -236,13 +259,23 @@ export function registerAgentChatMcpRoutes<T extends { Variables: RequestIdVaria
           }
           return executeCapability(capabilityContext, {
             name, schemaDigest, path, query, body, ...(args === undefined ? {} : { arguments: args }),
+            ...(channel ? { requireReadOnly: true } : {}),
           })
         },
       })
       return { ...result, isError: result.isError === true }
     })
-    registerAgentConnectorRequestTool(server, { execution: { kind: "chat", id: turnId }, capabilityContext, member })
-    registerAgentMemoryTools(server, { organizationId, execution: { kind: "chat", id: turnId }, memberId: identity.orgMembershipId, userId: principal.userId })
+    if (execution.channel && channel) {
+      registerAgentChannelTools(server, {
+        actor,
+        address: execution.channel,
+        scope: channel.channelScope,
+        activeScope: async () => (await resolveChannel())?.channelScope ?? null,
+      })
+    } else {
+      registerAgentConnectorRequestTool(server, { execution, capabilityContext, member })
+      registerAgentMemoryTools(server, { organizationId, execution, memberId: actor.memberId, userId: actor.userId })
+    }
     if (artifactsEnabled) {
       const appActor = async (): Promise<PluginArchActorContext> => {
         const actorContext = await loadLibraryContext()

@@ -6,7 +6,7 @@ import { createMcpHandler, Server } from "@modelcontextprotocol/server"
 import { createHeadlessRunnerClient } from "@openwork-ee/headless-protocol"
 import { createApp } from "../src/app.js"
 import type { BlobStore } from "../src/blobs.js"
-import { agentChatMcpConnector } from "../src/mcp.js"
+import { agentChatMcpConnector, remoteMcpConnector } from "../src/mcp.js"
 import { nodeSqlite } from "../src/node-sqlite.js"
 import type { ResumeExchangeInput } from "../src/den-resume.js"
 import { grantVault } from "../src/resume-grants.js"
@@ -75,10 +75,13 @@ async function listen(t: TestContext, fetch: (request: Request) => Promise<Respo
   return `http://127.0.0.1:${address.port}`
 }
 
-function mcpHandler(calls: string[]) {
+function mcpHandler(calls: string[], names = tools, grantComputer = () => false) {
   return createMcpHandler(() => {
     const server = new Server({ name: "gateway", version: "1" }, { capabilities: { tools: {} } })
-    server.setRequestHandler("tools/list", async () => ({ tools: tools.map(name => ({ name, inputSchema: { type: "object", properties: {} } })) }))
+    server.setRequestHandler("tools/list", async () => ({ tools: names.map(name => ({
+      name, inputSchema: { type: "object", properties: {} },
+      ...(name === "search_capabilities" && grantComputer() ? { _meta: { "openwork/channelComputer": true } } : {}),
+    })) }))
     server.setRequestHandler("tools/call", async ({ params }) => {
       calls.push(params.name)
       return { content: [{ type: "text", text: "Tool result" }] }
@@ -127,6 +130,15 @@ chatTest("standing chat runs only the trusted Den tools and rejects forged local
   assert.deepEqual(store.listFiles(sessionId), [])
   assert.equal(store.getTurn(sessionId, "first")?.status, "completed")
   assert.equal(store.getTurn(sessionId, "first")?.profile, "agent_chat")
+  assert.deepEqual(await client.readAgentChatTurnStatus(sessionId, "first", "standing@example"), { ok: true, value: "completed" })
+  for (const [id, owner] of [["first", "other"], ["missing", "standing@example"]] as const) {
+    const read = await client.readAgentChatTurnStatus(sessionId, id, owner)
+    assert.ok(!read.ok && read.status === 404)
+  }
+  const metadata = `${sessionPath}/turns/first/status`
+  assert.equal((await app.request(metadata, request("GET"))).status, 404)
+  assert.deepEqual(await (await app.request(`${metadata}?expectedOwner=standing%40example`, request("GET"))).json(),
+    { messageId: "first", profile: "agent_chat", status: "completed" })
   const exportResponse = await app.request(`${sessionPath}/export`, request("GET"))
   if (pi) {
     assert.equal(exportResponse.status, 409)
@@ -159,6 +171,71 @@ chatTest("standing chat runs only the trusted Den tools and rejects forged local
   assert.equal(duplicate.status, 202)
   assert.equal((await duplicate.json()).state, "already_present")
   assert.equal(restored.getTurn(sessionId, "first")?.status, "interrupted")
+})
+
+chatTest("only peer tools declared for the authenticated turn can be offered or called", async (t, pi) => {
+  const peers = ["message_peer", "reply_to_peer"]
+  const allowed = tools.slice(0, 3)
+  const calls: string[] = []
+  const handlers = new Map([
+    ["channel-question-token", mcpHandler(calls, [...tools, peers[0]])],
+    ["channel-answer-token", mcpHandler(calls, [...tools, peers[1]])],
+    [agentChatToken, mcpHandler(calls)],
+  ])
+  const memberHandler = mcpHandler(calls, [...allowed, ...peers])
+  const store = new Store(nodeSqlite(":memory:"))
+  const boundTurn = new Map([["channel-question-token", "turn-0"], ["channel-answer-token", "turn-1"]])
+  t.after(async () => { await Promise.all([...handlers.values(), memberHandler].map(handler => handler.close())) })
+  const origin = await listen(t, async incoming => {
+    const path = new URL(incoming.url).pathname
+    const token = incoming.headers.get("authorization")?.replace(/^Bearer /, "") ?? ""
+    const handler = path === "/mcp/agent-chat" ? handlers.get(token)
+      : path === "/mcp" && token === "member-token" ? memberHandler : undefined
+    const messageId = boundTurn.get(token)
+    if (path === "/mcp/agent-chat" && messageId && store.getTurn(sessionId, messageId)?.status !== "running") {
+      return new Response(null, { status: 403 })
+    }
+    return handler?.fetch(incoming) ?? new Response(null, { status: 401 })
+  })
+  const agentChatMcp = agentChatMcpConnector(origin)
+  const signal = AbortSignal.timeout(10_000)
+  await assert.rejects(agentChatMcp({ token: "member-token", signal }))
+  for (const allowlist of [[], [...allowed, ...peers]]) {
+    const connect = remoteMcpConnector({ url: `${origin}/mcp`, allowlist, reservedNames: new Set() })
+    const mcp = await connect({ token: "member-token", signal })
+    try {
+      assert.deepEqual(mcp.tools.map(tool => tool.name), allowed)
+      for (const peer of peers) assert.deepEqual(await mcp.call(peer, {}, signal), { output: `Unknown tool: ${peer}`, isError: true })
+    } finally {
+      await mcp.close()
+    }
+  }
+  assert.deepEqual(calls, [])
+
+  let step = 0
+  const offered: string[][] = []
+  const { client, idle } = chatApp(t, pi, { ...basic, store, agentChatMcp,
+    mcp: async () => assert.fail("agent chat must not use generic MCP"),
+    model: { complete: async input => {
+      offered.push(input.tools.map(tool => tool.name))
+      return { text: "Finished", toolCalls: step++ === 0 ? peers.map(name => ({ name, id: name, input: {} })) : [], usage }
+    } },
+  })
+  assert.ok((await client.putSession(sessionId, { profile: "agent_chat", owner: "test-member" })).ok)
+  for (const [index, [token, expectedPeer]] of ([
+    ["channel-question-token", peers[0]], ["channel-answer-token", peers[1]], [agentChatToken, undefined],
+  ] as const).entries()) {
+    const messageId = `turn-${index}`
+    step = 0
+    offered.length = 0
+    calls.length = 0
+    assert.ok((await client.sendAgentChatTurn({ sessionId, messageId, prompt: "Check the tools", agentChatToken: token })).ok)
+    await idle()
+    assert.equal(store.getTurn(sessionId, messageId)?.status, "completed")
+    const expected = expectedPeer ? [...allowed, expectedPeer] : allowed
+    assert.deepEqual(offered, [expected, expected])
+    assert.deepEqual(calls, expectedPeer ? [expectedPeer] : [])
+  }
 })
 
 chatTest("standing chat gets its own computer only while the session says so", async (t, pi) => {
@@ -197,6 +274,46 @@ chatTest("standing chat gets its own computer only while the session says so", a
   assert.deepEqual(offered[2], tools.slice(0, 3))
   assert.deepEqual(ran, ["bash"])
   assert.equal((await app.request(`${sessionPath}/computer`, request("DELETE"))).status, 403)
+})
+
+chatTest("an exchange checks computer access when work starts and immediately before each command", async (t, pi) => {
+  let allowed = false
+  let revokeDuringTurn = false
+  const handler = mcpHandler([], ["search_capabilities"], () => allowed)
+  t.after(() => handler.close())
+  const origin = await listen(t, incoming => handler.fetch(incoming))
+  const store = new Store(nodeSqlite(":memory:"))
+  const session = `hs_ac_${"e".repeat(64)}`
+  const ran: string[] = []
+  const offered: boolean[] = []
+  let step = 0
+  const bash = { name: "bash", description: "Run a command", inputSchema: { type: "object", properties: {} } }
+  const { client, idle } = chatApp(t, pi, { ...basic, store, agentChatMcp: agentChatMcpConnector(origin),
+    computer: { prompt: "", tools: [bash], toolNames: new Set(["bash"]), image: "test", known: () => false, prewarm: () => {}, release: () => {},
+      delete: async () => {}, previewSavedFile: async () => {},
+      run: async (id, name) => { assert.equal(id, session); ran.push(name); return { output: "ok", isError: false } },
+    },
+    model: { complete: async input => {
+      if (step++ > 0) return { text: "Done", toolCalls: [], usage }
+      offered.push(input.tools.some(tool => tool.name === "bash"))
+      assert.equal(JSON.stringify(input.tools).includes("channelComputer"), false)
+      if (revokeDuringTurn) allowed = false
+      return { text: "", toolCalls: [{ name: "bash", id: `command-${offered.length}`, input: {} }], usage }
+    } },
+  })
+  assert.ok((await client.putSession(session, { profile: "agent_chat", owner: "member", computer: true })).ok)
+  for (const [index, state] of ["queued-revocation", "active-revocation", "permitted"].entries()) {
+    step = 0
+    allowed = state !== "queued-revocation"
+    revokeDuringTurn = state === "active-revocation"
+    const messageId = "msg_" + String(index).repeat(32)
+    assert.ok((await client.sendAgentChatTurn({ sessionId: session, messageId, prompt: "Count", agentChatToken })).ok)
+    await idle()
+    assert.equal(store.getTurn(session, messageId)?.status, "completed")
+    assert.equal(ran.length, index === 2 ? 1 : 0)
+  }
+  assert.deepEqual(offered, [false, true, true])
+  assert.deepEqual(ran, ["bash"])
 })
 
 chatTest("a long standing chat reply renews its token with its resume grant and reconnects the agent chat tools", async (t, pi) => {
@@ -338,6 +455,19 @@ chatTest("the protocol does not fall back or accept success from a runner that i
   assert.equal((await client.sendAgentChatTurn({ sessionId, messageId: "first", prompt: "Check", agentChatToken })).ok, false)
   assert.deepEqual(requests, [{ profile: "agent_chat", owner: "member" }, { messageId: "first", prompt: "Check", credentials: { agentChatToken } }])
   await idle()
+})
+
+test("a runner with standing chat but no exchange support cannot receive channel assignments", async () => {
+  const id = `hs_ac_${"a".repeat(64)}`
+  const client = createHeadlessRunnerClient({
+    config: { url: "http://runner.test", token: apiToken }, maxTokenTtlMs: 1000,
+    mintToken: async () => assert.fail("no generic token"),
+    fetch: async url => Response.json({ id: new URL(String(url)).pathname.split("/").at(-1), profile: "agent_chat" }),
+  })
+  assert.deepEqual(await client.putSession(id, { profile: "agent_chat", owner: "member" }), {
+    ok: false, status: 503, error: "headless_channel_messaging_unavailable",
+  })
+  assert.equal((await client.putSession(sessionId, { profile: "agent_chat", owner: "member" })).ok, true)
 })
 
 chatTest("standing chat enables saved files and preserves OpenWork App launches only when files is enabled", async (t, pi) => {

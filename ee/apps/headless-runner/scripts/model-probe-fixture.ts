@@ -1,6 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
+import { HEADLESS_SESSION_HEADER } from "@openwork/types/den/workbot-usage"
 import { loadConfig, type Config } from "../src/config.js"
 import { nodeSqlite } from "../src/node-sqlite.js"
+import { LazyEngine } from "../src/pi/lazy.js"
 import { createRuntime } from "../src/runtime.js"
 import { Store } from "../src/store.js"
 
@@ -26,6 +28,8 @@ export async function modelProbeFixture(options: {
   answer?: string
   providerPort?: number
   acceptKey?: (key: string) => boolean
+  mcpUrl?: string
+  responseCall?: (body: unknown, session: string) => Promise<{ name: string; input: object } | undefined>
 } = {}) {
   let mode = options.mode ?? "answered"
   const modelKey = options.modelKey ?? "fixture-model-key"
@@ -69,8 +73,12 @@ export async function modelProbeFixture(options: {
     }
     if (protocol === "openai-responses" && typeof body === "object" && body !== null && "stream" in body && body.stream === true) {
       response.setHeader("content-type", "text/event-stream")
-      const result = { model: reportedModel, status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }], usage: { input_tokens: 1, output_tokens: 1 } }
-      response.end([{ type: "response.output_text.delta", delta: text }, { type: "response.completed", response: result }].map(event => `data: ${JSON.stringify(event)}\n\n`).join(""))
+      const call = await options.responseCall?.(body, String(request.headers[HEADLESS_SESSION_HEADER] ?? ""))
+      const output = call
+        ? [{ type: "function_call", call_id: `call_${calls.length}`, name: call.name, arguments: JSON.stringify(call.input) }]
+        : [{ type: "message", role: "assistant", content: [{ type: "output_text", text }] }]
+      const result = { model: reportedModel, status: "completed", output, usage: { input_tokens: 1, output_tokens: 1 } }
+      response.end([...(call ? [] : [{ type: "response.output_text.delta", delta: text }]), { type: "response.completed", response: result }].map(event => `data: ${JSON.stringify(event)}\n\n`).join(""))
       return
     }
     response.end(JSON.stringify(protocol === "anthropic"
@@ -81,7 +89,13 @@ export async function modelProbeFixture(options: {
   }, options.providerPort)
   const sql = nodeSqlite(":memory:")
   try {
-    const runtime = await createRuntime(loadConfig({ HEADLESS_API_TOKEN: "r".repeat(32), HEADLESS_MODEL_PROTOCOL: options.protocol ?? "openai", HEADLESS_MODEL_BASE_URL: `${provider.url}${options.basePath ?? ""}`, HEADLESS_MODEL: "gateway/other", HEADLESS_MODEL_API_KEY: modelKey }), new Store(sql))
+    const runtime = await createRuntime(loadConfig({
+      HEADLESS_API_TOKEN: "r".repeat(32), HEADLESS_MODEL_PROTOCOL: options.protocol ?? "openai",
+      HEADLESS_MODEL_BASE_URL: `${provider.url}${options.basePath ?? ""}`, HEADLESS_MODEL: "gateway/other",
+      HEADLESS_MODEL_API_KEY: modelKey, HEADLESS_MCP_URL: options.mcpUrl,
+    }), new Store(sql), undefined, {
+      createEngine: config => new LazyEngine(config, async () => (await import("../src/pi/node-host.js")).nodePiStorageHost(":memory:")),
+    })
     const runner = await listen(async (request, response) => {
       let body = ""; for await (const chunk of request) body += chunk
       const headers = new Headers()
@@ -100,7 +114,7 @@ export async function modelProbeFixture(options: {
       calls: () => [...calls],
       setMode: (next: ProbeFixtureMode) => { mode = next },
       sessionCount: () => sql.prepare("SELECT COUNT(*) AS count FROM sessions").get()?.count,
-      async close() { await runner.close(); await provider.close(); sql.close() },
+      async close() { await runner.close(); await runtime.shutdown(); await provider.close(); sql.close() },
     }
   } catch (error) { await provider.close(); sql.close(); throw error }
 }

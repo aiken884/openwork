@@ -50,6 +50,12 @@
     "reason": "The detached view must revalidate the exact catalog item before rendering a tile and withdraw the popup on access loss. Its tile content keeps the normal gallery parts."
   },
   {
+    "file": "apps/app/src/react-app/kernel/modules/channel-agent-picker.tsx",
+    "owner": "ChannelAgentSelection",
+    "reviewer": "Extensions platform",
+    "reason": "Only the host may present the verified Personal Agent directory and return the member’s exact selections. A requesting page cannot replace the identities or selection controls."
+  },
+  {
     "file": "apps/app/src/react-app/kernel/modules/media-consent.tsx",
     "owner": "ChatConsent",
     "reviewer": "Extensions platform",

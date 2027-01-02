@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react"
 import type { ClientExports, ExtensionSessionComputer, ExtensionSessionState, PageProps } from "@openwork/ui/modules"
-import { Review } from "./review"
+import { AgentReview, Review } from "./review"
 
 const briefs = [
   { requestId: "interviews", title: "Interview guide", prompt: "Draft five questions for a first conversation with a video editor about their workflow." },
@@ -213,6 +213,11 @@ function Goal({ sessions, Button }: OfficeProps) {
       chatRef={refs[brief.requestId]} state={states[brief.requestId]} />)}
     {sessions?.channels && refs.interviews && refs.launch && <Review key={`${refs.interviews}:${refs.launch}`}
       sessions={sessions} channels={sessions.channels} Button={Button} interviews={refs.interviews} launch={refs.launch} />}
+    {sessions?.channels?.pickAgents && briefs.map(({ requestId, title }) => {
+      const ref = refs[requestId]
+      return ref && sessions.channels ? <AgentReview key={ref} sessions={sessions} channels={sessions.channels}
+        Button={Button} lead={requestId} title={title} chatRef={ref} /> : null
+    })}
   </>
 }
 

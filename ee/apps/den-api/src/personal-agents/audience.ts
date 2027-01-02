@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray } from "@openwork-ee/den-db/drizzle"
-import { MemberTable, PersonalAgentAudienceTable, PersonalAgentShareTable, PersonalAgentTable, TeamTable } from "@openwork-ee/den-db/schema"
+import { MemberTable, PersonalAgentAudienceTable, PersonalAgentChatTable, PersonalAgentShareTable, PersonalAgentTable, TeamTable } from "@openwork-ee/den-db/schema"
 import { createDenTypeId, isDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
 import type { PersonalAgentAudience, SetPersonalAgentAudience } from "@openwork/types/den/personal-agents"
 import { db } from "../db.js"
@@ -11,6 +11,23 @@ type AgentRow = typeof PersonalAgentTable.$inferSelect
 export const EMPTY_PERSONAL_AGENT_AUDIENCE: PersonalAgentAudience = { organization: false, autoAddOrganization: false, teams: [] }
 export const PERSONAL_AGENT_NOT_SHARED = "personal_agent_not_shared"
 export const PERSONAL_AGENT_INVALID_TEAM = "personal_agent_invalid_team"
+
+export async function personalAgentListing(caller: PersonalAgentCaller, ids: AgentRow["id"][]) {
+  const [audiences, chats] = await Promise.all([
+    personalAgentAudiences(caller.organizationId, ids),
+    db.$primary.selectDistinct({ id: PersonalAgentChatTable.agent_id }).from(PersonalAgentChatTable).where(and(
+      eq(PersonalAgentChatTable.organization_id, normalizeDenTypeId("organization", caller.organizationId)),
+      eq(PersonalAgentChatTable.member_id, normalizeDenTypeId("member", caller.memberId)), inArray(PersonalAgentChatTable.agent_id, ids),
+    )),
+  ])
+  const withChat = new Set(chats.map(chat => chat.id))
+  return (id: AgentRow["id"], directlyListed: boolean, teamIds: ReadonlySet<string>) => {
+    const audience = audiences.get(id) ?? EMPTY_PERSONAL_AGENT_AUDIENCE
+    const listed = directlyListed || withChat.has(id) || audience.autoAddOrganization
+      || audience.teams.some(team => team.autoAdd && teamIds.has(team.teamId))
+    return { audience, listed }
+  }
+}
 
 export async function personalAgentAudiences(organization: string, agentIds: AgentRow["id"][]): Promise<Map<string, PersonalAgentAudience>> {
   const organizationId = normalizeDenTypeId("organization", organization)
